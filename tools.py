@@ -56,6 +56,18 @@ def _normalize_artifact(value: str) -> str:
     return _ARTIFACT_ALIASES.get(artifact, artifact)
 
 
+def _invalidate_dashboard_sources_cache() -> None:
+    try:
+        from .dashboard.plugin_api import invalidate_sources_cache
+        invalidate_sources_cache()
+    except Exception:
+        try:
+            from dashboard.plugin_api import invalidate_sources_cache
+            invalidate_sources_cache()
+        except Exception:
+            pass
+
+
 def _run(args: list[str], workdir: Any = None) -> str:
     exe = _openspec_bin()
     if not exe:
@@ -101,6 +113,8 @@ def _run(args: list[str], workdir: Any = None) -> str:
 
     stdout = proc.stdout[-MAX_OUTPUT_CHARS:]
     stderr = proc.stderr[-MAX_OUTPUT_CHARS:]
+    if proc.returncode == 0 and any(verb in args for verb in ("init", "archive", "unarchive", "new", "sync")):
+        _invalidate_dashboard_sources_cache()
     return json.dumps({
         "ok": proc.returncode == 0,
         "exit_code": proc.returncode,
@@ -711,6 +725,7 @@ def openspec_idea_create(args: dict, **kwargs) -> str:
     sections.append("")
 
     path.write_text("\n".join(sections), encoding="utf-8")
+    _invalidate_dashboard_sources_cache()
     return json.dumps({
         "ok": True,
         "slug": slug,
@@ -790,6 +805,7 @@ def openspec_idea_enrich(args: dict, **kwargs) -> str:
     else:
         content = content.rstrip() + "\n\n" + report
     path.write_text(content, encoding="utf-8")
+    _invalidate_dashboard_sources_cache()
 
     return json.dumps({
         "ok": True,
@@ -896,6 +912,7 @@ The system SHALL implement the approved behavior described by the promoted idea 
     }
     # OpenSpec >= 1.15 warns (and fails --strict) on unknown keys; x- keys are tool extensions (OPENSPEC-INV-1).
     (change_dir / ".openspec.yaml").write_text("schema: spec-driven\nx-sourceIdea: " + json.dumps(rel_idea) + "\nx-promotedAt: " + json.dumps(created) + "\n", encoding="utf-8")
+    _invalidate_dashboard_sources_cache()
 
     return json.dumps({
         "ok": True,
@@ -935,6 +952,7 @@ def openspec_change_create(args: dict, **kwargs) -> str:
     )
     if error:
         return _error(error, change=change, change_path=str(_change_path(root, change)))
+    _invalidate_dashboard_sources_cache()
     return json.dumps(result)
 
 
@@ -960,6 +978,7 @@ def openspec_change_promote(args: dict, **kwargs) -> str:
             break
     spec_path = _write_placeholder_spec(change_dir, change, title)
     tasks = _parse_tasks(tasks_path)
+    _invalidate_dashboard_sources_cache()
     return json.dumps({
         "ok": True,
         "change": change,
@@ -1013,6 +1032,7 @@ def openspec_change_sequence_set(args: dict, **kwargs) -> str:
     source_id = str(source.get("id") or source.get("token"))
     group_id = str(args.get("group_id") or args.get("groupId") or "default").strip() or "default"
     sequence = registry.set_change_sequence(source_id, changes, group_id=group_id, dependencies=dependencies)
+    _invalidate_dashboard_sources_cache()
     return json.dumps({
         "ok": True,
         "source": registry.effective_name(source),
@@ -1109,6 +1129,7 @@ def openspec_task_set_status(args: dict, **kwargs) -> str:
         updated_lines.append(line)
     tasks_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
     tasks = _parse_tasks(tasks_path)
+    _invalidate_dashboard_sources_cache()
     return json.dumps({
         "ok": True,
         "change": change,
@@ -1602,6 +1623,7 @@ def openspec_change_archive(args: dict, **kwargs) -> str:
         "archived_kanban_cards": archived_cards,
         "architecture_doc_check": "docs/architecture.md",
     }
+    _invalidate_dashboard_sources_cache()
     return json.dumps({
         "ok": True,
         "change": change,
@@ -1643,6 +1665,7 @@ def openspec_change_unarchive(args: dict, **kwargs) -> str:
         shutil.rmtree(active_dir)
     shutil.move(str(archive_dir), str(active_dir))
     status = _derive_status(active_dir / "tasks.md")
+    _invalidate_dashboard_sources_cache()
     return json.dumps({
         "ok": True,
         "change": change,
@@ -1935,6 +1958,7 @@ def openspec_spec_create(args: dict, **kwargs) -> str:
 
     spec_path.parent.mkdir(parents=True, exist_ok=True)
     spec_path.write_text(md, encoding="utf-8")
+    _invalidate_dashboard_sources_cache()
 
     return json.dumps({
         "ok": True,

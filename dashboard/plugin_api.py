@@ -30,16 +30,20 @@ session cookie set when you load the dashboard HTML).
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
+import copy
 import difflib
 import importlib.util
 import os
 import re
 import sqlite3
 import subprocess
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -1089,12 +1093,256 @@ def _session_source(cwd: str, registered: list[dict[str, Any]], crew: _CrewLinke
     return {**_source_payload(ad_hoc, crew), "unregistered": True}
 
 
+_SOURCES_CACHE_LOCK = threading.Lock()
+_SOURCES_CACHE_ENTRIES: dict[str, _SourcesCacheEntry] = {}
+_SOURCES_CACHE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="openspec-sources-cache",
+)
+
+_SOURCES_FRESH_TTL_S = 30.0
+_SOURCES_COLD_TIMEOUT_S = 5.0
+_SOURCES_SWR_SOFT_DEADLINE_S = 1.5
+_SOURCES_MAX_STALE_S = 120.0
+
+
+def _stat_file_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (-1, -1)
+
+
+def _sources_tree_signature(hermes_home: Path, registered: Optional[list[dict[str, Any]]] = None) -> tuple:
+    db_path = hermes_home / "openspec.db"
+    sig: list[Any] = [str(db_path), *_stat_file_sig(db_path)]
+    if registered is None:
+        registered = _registered_sources()
+    for s in registered:
+        raw_p = s.get("path")
+        if raw_p:
+            root = Path(raw_p).expanduser()
+            os_root = root / "openspec"
+            sig.extend([
+                str(os_root),
+                *_stat_file_sig(os_root),
+                *_stat_file_sig(os_root / "changes"),
+                *_stat_file_sig(os_root / "specs"),
+                *_stat_file_sig(os_root / "ideas"),
+            ])
+    return tuple(sig)
+
+
+class _SourcesCacheEntry:
+    def __init__(self, key: str):
+        self.key = key
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.state: Literal["EMPTY", "COMPUTING_COLD", "FRESH", "STALE_REFRESHING"] = "EMPTY"
+        self.gen: int = 0
+        self.ts: float = 0.0
+        self.sig: tuple = ()
+        self.value: Optional[dict[str, Any]] = None
+        self.in_flight: Optional[concurrent.futures.Future] = None
+        self.cancel_event: threading.Event = threading.Event()
+        self.last_error: Optional[Exception] = None
+
+
+def _get_sources_cache_entry(key: str) -> _SourcesCacheEntry:
+    with _SOURCES_CACHE_LOCK:
+        entry = _SOURCES_CACHE_ENTRIES.get(key)
+        if entry is None:
+            entry = _SourcesCacheEntry(key)
+            _SOURCES_CACHE_ENTRIES[key] = entry
+        return entry
+
+
+def invalidate_sources_cache(hermes_home: Optional[Path] = None) -> None:
+    with _SOURCES_CACHE_LOCK:
+        if hermes_home is None:
+            entries = list(_SOURCES_CACHE_ENTRIES.values())
+        else:
+            target = Path(hermes_home)
+            entries = [e for k, e in _SOURCES_CACHE_ENTRIES.items() if Path(k) == target]
+
+    for entry in entries:
+        with entry.lock:
+            entry.gen += 1
+            entry.state = "EMPTY"
+            entry.value = None
+            entry.ts = 0.0
+            entry.sig = ()
+            entry.cancel_event.set()
+            if entry.in_flight is not None:
+                if entry.in_flight.cancel():
+                    entry.in_flight = None
+                else:
+                    # Running worker: keep entry.in_flight slot occupied until worker exits
+                    pass
+            entry.cond.notify_all()
+
+
+def shutdown_sources_cache(wait: bool = True, timeout_s: float = 5.0) -> None:
+    with _SOURCES_CACHE_LOCK:
+        entries = list(_SOURCES_CACHE_ENTRIES.values())
+        _SOURCES_CACHE_ENTRIES.clear()
+
+    running_futures: list[concurrent.futures.Future] = []
+    for entry in entries:
+        with entry.lock:
+            entry.gen += 1
+            entry.state = "EMPTY"
+            entry.cancel_event.set()
+            if entry.in_flight is not None:
+                if not entry.in_flight.cancel():
+                    running_futures.append(entry.in_flight)
+                entry.in_flight = None
+            entry.cond.notify_all()
+
+    if wait and running_futures:
+        concurrent.futures.wait(running_futures, timeout=timeout_s)
+
+
+def _run_sources_collector(
+    entry: _SourcesCacheEntry,
+    gen: int,
+    cancel_event: threading.Event,
+    home: Path,
+) -> None:
+    try:
+        if cancel_event.is_set():
+            return
+        crew = _crew_linker()
+        registered = _registered_sources()
+        val = {"sources": [_source_payload(s, crew) for s in registered]}
+        sig = _sources_tree_signature(home, registered)
+        with entry.lock:
+            if entry.gen == gen and not cancel_event.is_set():
+                entry.value = val
+                entry.sig = sig
+                entry.ts = time.time()
+                entry.state = "FRESH"
+                entry.last_error = None
+    except Exception as exc:
+        with entry.lock:
+            if entry.gen == gen:
+                entry.last_error = exc
+                if entry.state == "STALE_REFRESHING" and entry.value is not None:
+                    entry.state = "FRESH"
+                else:
+                    entry.state = "EMPTY"
+    finally:
+        with entry.lock:
+            entry.in_flight = None
+            entry.cond.notify_all()
+
+
+def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
+    key = str(hermes_home)
+    entry = _get_sources_cache_entry(key)
+    deadline = time.time() + _SOURCES_COLD_TIMEOUT_S
+
+    while True:
+        spawn = False
+        gen = 0
+        cancel_event = entry.cancel_event
+        stale_val: Optional[dict[str, Any]] = None
+
+        with entry.lock:
+            now = time.time()
+            age = (now - entry.ts) if entry.value is not None else float("inf")
+            curr_sig = _sources_tree_signature(hermes_home)
+
+            if entry.value is not None and entry.sig != curr_sig:
+                age = max(age, _SOURCES_FRESH_TTL_S + 0.1)
+
+            if entry.state == "FRESH" and age <= _SOURCES_FRESH_TTL_S and entry.value is not None:
+                return copy.deepcopy(entry.value)
+
+            # Strict no-replacement-while-running
+            if entry.in_flight is not None:
+                spawn = False
+            elif entry.state == "EMPTY" or age > _SOURCES_MAX_STALE_S or entry.value is None:
+                entry.state = "COMPUTING_COLD"
+                entry.gen += 1
+                gen = entry.gen
+                entry.cancel_event = threading.Event()
+                cancel_event = entry.cancel_event
+                entry.last_error = None
+                spawn = True
+            elif entry.state == "FRESH":
+                stale_val = entry.value
+                entry.state = "STALE_REFRESHING"
+                entry.gen += 1
+                gen = entry.gen
+                entry.cancel_event = threading.Event()
+                cancel_event = entry.cancel_event
+                entry.last_error = None
+                spawn = True
+            else:
+                spawn = False
+
+            if spawn:
+                fut = _SOURCES_CACHE_EXECUTOR.submit(
+                    _run_sources_collector,
+                    entry,
+                    gen,
+                    cancel_event,
+                    hermes_home,
+                )
+                entry.in_flight = fut
+
+            curr_state = entry.state
+            if stale_val is None:
+                stale_val = entry.value
+
+        if curr_state in ("EMPTY", "COMPUTING_COLD"):
+            with entry.lock:
+                while (
+                    (entry.state == "COMPUTING_COLD" or entry.in_flight is not None)
+                    and entry.value is None
+                    and entry.last_error is None
+                ):
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        entry.gen += 1
+                        entry.state = "EMPTY"
+                        entry.cancel_event.set()
+                        if entry.in_flight is not None:
+                            if entry.in_flight.cancel():
+                                entry.in_flight = None
+                        entry.cond.notify_all()
+                        raise HTTPException(status_code=504, detail="OpenSpec sources scan timed out")
+                    entry.cond.wait(timeout=remaining)
+
+                if entry.last_error is not None:
+                    err = entry.last_error
+                    entry.last_error = None
+                    raise err
+                if entry.value is not None:
+                    return copy.deepcopy(entry.value)
+                # Invalidation cleared value while worker was in flight; loop to run replacement
+                continue
+        else:
+            with entry.lock:
+                if entry.state == "STALE_REFRESHING":
+                    entry.cond.wait(timeout=_SOURCES_SWR_SOFT_DEADLINE_S)
+                if entry.state == "FRESH" and entry.value is not None:
+                    return copy.deepcopy(entry.value)
+                if stale_val is not None:
+                    return copy.deepcopy(stale_val)
+                raise HTTPException(status_code=503, detail="OpenSpec sources scan unavailable")
+
+
 @router.get("/sources")
 def list_sources(cwd: Optional[str] = None):
-    crew = _crew_linker()  # one read-only pass over the kanban databases per request
-    registered = _registered_sources()
-    body: dict[str, Any] = {"sources": [_source_payload(s, crew) for s in registered]}
+    home = _hermes_home()
+    cached = _get_cached_sources_payload(home)
+    body: dict[str, Any] = {"sources": cached.get("sources", [])}
     if cwd is not None and cwd.strip():
+        crew = _crew_linker()
+        registered = _registered_sources()
         body["sessionSource"] = _session_source(cwd, registered, crew)
     return body
 
@@ -1111,6 +1359,7 @@ def add_source(body: _SourceCreate):
         raise HTTPException(status_code=400, detail=error or "Invalid path")
     try:
         source = _registry.add_source(raw_path, str(body.name or "").strip())
+        invalidate_sources_cache(_hermes_home())
     except ValueError:
         raise HTTPException(status_code=409, detail="Source already registered")
     return {"ok": True, "source": _source_payload(source)}
@@ -1122,6 +1371,7 @@ def remove_source(source_id: str):
         raise HTTPException(status_code=503, detail="OpenSpec registry not available")
     if not _registry.remove_source(source_id):
         raise HTTPException(status_code=404, detail="Source not found")
+    invalidate_sources_cache(_hermes_home())
     return {"ok": True}
 
 
@@ -1137,6 +1387,7 @@ def update_source(source_id: str, body: _SourceCreate):
         raise HTTPException(status_code=400, detail=error or "Invalid path")
     try:
         source = _registry.update_source(source_id, path=raw_path, name=str(body.name or "").strip())
+        invalidate_sources_cache(_hermes_home())
     except ValueError:
         raise HTTPException(status_code=409, detail="Source already registered")
     if source is None:
@@ -1171,6 +1422,7 @@ def init_source(source_id: str):
             raise HTTPException(status_code=504, detail="openspec init timed out")
     try:
         _ensure_openspec_layout(root)
+        invalidate_sources_cache(_hermes_home())
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to create openspec/ structure: {exc}")
     return {"ok": True, "message": "OpenSpec initialized", "source": _source_payload(source)}
@@ -1257,6 +1509,8 @@ def discover_sources(source_id: str, body: Optional[_SourceDiscover] = None):
                 "id": added["id"], "token": added["token"], "name": added["name"] or cand.name,
                 "path": added["path"],
             })
+    if register and registered:
+        invalidate_sources_cache(_hermes_home())
     return {"ok": True, "candidates": candidates, "registered": registered}
 
 
