@@ -60,12 +60,13 @@ def _invalidate_dashboard_sources_cache() -> None:
     try:
         from .dashboard.plugin_api import invalidate_sources_cache
         invalidate_sources_cache()
-    except Exception:
+    except Exception as exc:
         try:
             from dashboard.plugin_api import invalidate_sources_cache
             invalidate_sources_cache()
-        except Exception:
-            pass
+        except Exception as exc2:
+            import logging
+            logging.getLogger("openspec.tools").debug("dashboard sources cache invalidation skipped: %s; %s", exc, exc2)
 
 
 def _run(args: list[str], workdir: Any = None) -> str:

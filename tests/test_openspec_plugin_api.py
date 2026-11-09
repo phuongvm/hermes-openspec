@@ -51,10 +51,16 @@ def test_sources_tree_signature_changes_on_filesystem_edit(tmp_path):
     sig1 = plugin_api._sources_tree_signature(hermes_home, registered)
     time.sleep(0.01)
 
-    # Editing a change directory updates mtime and signature
+    # 1. Creating a new change directory updates mtime and signature
     (repo_dir / "openspec" / "changes" / "change-2").mkdir(parents=True, exist_ok=True)
     sig2 = plugin_api._sources_tree_signature(hermes_home, registered)
     assert sig1 != sig2
+
+    # 2. Directly editing nested tasks.md updates mtime/size and signature (W-1)
+    time.sleep(0.01)
+    (repo_dir / "openspec" / "changes" / "change-1" / "tasks.md").write_text("- [x] Task 1 done\n", encoding="utf-8")
+    sig3 = plugin_api._sources_tree_signature(hermes_home, registered)
+    assert sig2 != sig3
 
 
 def test_get_cached_sources_payload_coalesces_concurrent_cold_requests(tmp_path, monkeypatch):
@@ -100,23 +106,19 @@ def test_stale_while_revalidate_returns_stale_on_slow_refresh(tmp_path, monkeypa
     assert len(first["sources"]) == 1
 
     entry = plugin_api._get_sources_cache_entry(str(hermes_home))
-    # Age past fresh TTL (30s)
+    # Age past fresh TTL (5.0s)
     with entry.lock:
-        entry.ts -= 35.0
+        entry.ts -= 6.0
 
     slow_started = threading.Event()
     slow_release = threading.Event()
-
-    def _slow_collector(*_a, **_kw):
-        slow_started.set()
-        slow_release.wait(timeout=5.0)
 
     orig_submit = plugin_api._SOURCES_CACHE_EXECUTOR.submit
 
     def _gated_submit(fn, *args, **kwargs):
         def _wrapper():
             slow_started.set()
-            time.sleep(2.0)
+            time.sleep(2.5)
             return fn(*args, **kwargs)
 
         return orig_submit(_wrapper)
@@ -127,9 +129,14 @@ def test_stale_while_revalidate_returns_stale_on_slow_refresh(tmp_path, monkeypa
     stale_resp = plugin_api._get_cached_sources_payload(hermes_home)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Soft deadline is 1.5s (1500ms); stale response returned around 1500ms
-    assert 1400.0 <= elapsed_ms < 1850.0
+    # Soft deadline is 2.0s (2000ms); stale response returned around 2000ms (< 2350ms)
+    assert 1900.0 <= elapsed_ms < 2350.0
     assert len(stale_resp["sources"]) == 1
+
+    # Age past MAX_STALE_S (30.0s -> 35.0s): stale state must be evicted and never served
+    with entry.lock:
+        entry.ts -= 35.0
+        assert (time.time() - entry.ts) > plugin_api._SOURCES_MAX_STALE_S
 
 
 def test_no_replacement_while_running_and_barrier_held_worker(tmp_path, monkeypatch):

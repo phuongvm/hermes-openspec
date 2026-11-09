@@ -1100,10 +1100,10 @@ _SOURCES_CACHE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     thread_name_prefix="openspec-sources-cache",
 )
 
-_SOURCES_FRESH_TTL_S = 30.0
-_SOURCES_COLD_TIMEOUT_S = 5.0
-_SOURCES_SWR_SOFT_DEADLINE_S = 1.5
-_SOURCES_MAX_STALE_S = 120.0
+_SOURCES_FRESH_TTL_S = 5.0
+_SOURCES_COLD_TIMEOUT_S = 10.0
+_SOURCES_SWR_SOFT_DEADLINE_S = 2.0
+_SOURCES_MAX_STALE_S = 30.0
 
 
 def _stat_file_sig(path: Path) -> tuple[int, int]:
@@ -1131,6 +1131,19 @@ def _sources_tree_signature(hermes_home: Path, registered: Optional[list[dict[st
                 *_stat_file_sig(os_root / "specs"),
                 *_stat_file_sig(os_root / "ideas"),
             ])
+            changes_dir = os_root / "changes"
+            if changes_dir.is_dir():
+                try:
+                    for child in sorted(changes_dir.iterdir(), key=lambda c: c.name.lower()):
+                        if child.is_dir() and not child.name.startswith("."):
+                            sig.extend([
+                                str(child),
+                                *_stat_file_sig(child),
+                                *_stat_file_sig(child / "tasks.md"),
+                                *_stat_file_sig(child / "proposal.md"),
+                            ])
+                except OSError:
+                    pass
     return tuple(sig)
 
 
