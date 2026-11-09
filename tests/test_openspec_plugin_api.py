@@ -4,16 +4,12 @@ invalidation, no-replacement-while-running worker limits, and shutdown.
 
 from __future__ import annotations
 
-import concurrent.futures
-import copy
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi import HTTPException
-from fastapi.testclient import TestClient
 
 from dashboard import plugin_api
 
@@ -111,7 +107,6 @@ def test_stale_while_revalidate_returns_stale_on_slow_refresh(tmp_path, monkeypa
         entry.ts -= 6.0
 
     slow_started = threading.Event()
-    slow_release = threading.Event()
 
     orig_submit = plugin_api._SOURCES_CACHE_EXECUTOR.submit
 
@@ -213,13 +208,15 @@ def test_shutdown_sources_cache_cancels_pending_and_waits_for_running(tmp_path, 
         time.sleep(0.2)
         worker_done.set()
 
-    fut = plugin_api._SOURCES_CACHE_EXECUTOR.submit(_slow_task)
+    fut = plugin_api._get_sources_cache_executor().submit(_slow_task)
     entry.in_flight = fut
     assert worker_entered.wait(timeout=5.0)
 
+    ex = plugin_api._get_sources_cache_executor()
     plugin_api.shutdown_sources_cache(wait=True, timeout_s=3.0)
     assert worker_done.is_set()
     assert entry.in_flight is None
+    assert ex._shutdown is True
 
 
 def test_invalidation_wired_across_mutation_endpoints(tmp_path, monkeypatch):

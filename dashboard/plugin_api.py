@@ -33,9 +33,9 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import copy
+import atexit
 import difflib
 import importlib.util
-import os
 import re
 import sqlite3
 import subprocess
@@ -1100,6 +1100,17 @@ _SOURCES_CACHE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     thread_name_prefix="openspec-sources-cache",
 )
 
+
+def _get_sources_cache_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _SOURCES_CACHE_EXECUTOR
+    with _SOURCES_CACHE_LOCK:
+        if _SOURCES_CACHE_EXECUTOR is None or getattr(_SOURCES_CACHE_EXECUTOR, "_shutdown", False):
+            _SOURCES_CACHE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="openspec-sources-cache",
+            )
+        return _SOURCES_CACHE_EXECUTOR
+
 _SOURCES_FRESH_TTL_S = 5.0
 _SOURCES_COLD_TIMEOUT_S = 10.0
 _SOURCES_SWR_SOFT_DEADLINE_S = 2.0
@@ -1142,8 +1153,9 @@ def _sources_tree_signature(hermes_home: Path, registered: Optional[list[dict[st
                                 *_stat_file_sig(child / "tasks.md"),
                                 *_stat_file_sig(child / "proposal.md"),
                             ])
-                except OSError:
-                    pass
+                except OSError as exc:
+                    import logging
+                    logging.getLogger("openspec.dashboard").debug("change dir walk stat error: %s", exc)
     return tuple(sig)
 
 
@@ -1197,9 +1209,11 @@ def invalidate_sources_cache(hermes_home: Optional[Path] = None) -> None:
 
 
 def shutdown_sources_cache(wait: bool = True, timeout_s: float = 5.0) -> None:
+    global _SOURCES_CACHE_EXECUTOR
     with _SOURCES_CACHE_LOCK:
         entries = list(_SOURCES_CACHE_ENTRIES.values())
         _SOURCES_CACHE_ENTRIES.clear()
+        ex = _SOURCES_CACHE_EXECUTOR
 
     running_futures: list[concurrent.futures.Future] = []
     for entry in entries:
@@ -1213,8 +1227,14 @@ def shutdown_sources_cache(wait: bool = True, timeout_s: float = 5.0) -> None:
                 entry.in_flight = None
             entry.cond.notify_all()
 
+    if ex is not None:
+        ex.shutdown(wait=wait, cancel_futures=True)
+
     if wait and running_futures:
         concurrent.futures.wait(running_futures, timeout=timeout_s)
+
+
+atexit.register(lambda: shutdown_sources_cache(wait=False))
 
 
 def _run_sources_collector(
@@ -1228,8 +1248,17 @@ def _run_sources_collector(
             return
         crew = _crew_linker()
         registered = _registered_sources()
-        val = {"sources": [_source_payload(s, crew) for s in registered]}
+        sources_list = []
+        for s in registered:
+            if cancel_event.is_set():
+                return
+            sources_list.append(_source_payload(s, crew))
+        if cancel_event.is_set():
+            return
+        val = {"sources": sources_list}
         sig = _sources_tree_signature(home, registered)
+        if cancel_event.is_set():
+            return
         with entry.lock:
             if entry.gen == gen and not cancel_event.is_set():
                 entry.value = val
@@ -1261,11 +1290,11 @@ def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
         gen = 0
         cancel_event = entry.cancel_event
         stale_val: Optional[dict[str, Any]] = None
+        curr_sig = _sources_tree_signature(hermes_home)
 
         with entry.lock:
             now = time.time()
             age = (now - entry.ts) if entry.value is not None else float("inf")
-            curr_sig = _sources_tree_signature(hermes_home)
 
             if entry.value is not None and entry.sig != curr_sig:
                 age = max(age, _SOURCES_FRESH_TTL_S + 0.1)
@@ -1297,7 +1326,7 @@ def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
                 spawn = False
 
             if spawn:
-                fut = _SOURCES_CACHE_EXECUTOR.submit(
+                fut = _get_sources_cache_executor().submit(
                     _run_sources_collector,
                     entry,
                     gen,
