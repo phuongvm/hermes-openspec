@@ -219,6 +219,29 @@ def test_shutdown_sources_cache_cancels_pending_and_waits_for_running(tmp_path, 
     assert ex._shutdown is True
 
 
+def test_shutdown_sources_cache_respects_bounded_timeout(tmp_path):
+    hermes_home, repo_dir = _setup_mock_source(tmp_path)
+    entry = plugin_api._get_sources_cache_entry(str(hermes_home))
+
+    worker_entered = threading.Event()
+    worker_release = threading.Event()
+
+    def _stuck_task():
+        worker_entered.set()
+        worker_release.wait(timeout=5.0)
+
+    fut = plugin_api._get_sources_cache_executor().submit(_stuck_task)
+    entry.in_flight = fut
+    assert worker_entered.wait(timeout=5.0)
+
+    t0 = time.perf_counter()
+    plugin_api.shutdown_sources_cache(wait=True, timeout_s=0.05)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.20, f"Shutdown hook took {elapsed:.3f}s, exceeding bounded timeout"
+    worker_release.set()
+
+
 def test_invalidation_wired_across_mutation_endpoints(tmp_path, monkeypatch):
     hermes_home, repo_dir = _setup_mock_source(tmp_path)
     monkeypatch.setattr(plugin_api, "_hermes_home", lambda: hermes_home)

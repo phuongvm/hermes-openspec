@@ -1228,7 +1228,7 @@ def shutdown_sources_cache(wait: bool = True, timeout_s: float = 5.0) -> None:
             entry.cond.notify_all()
 
     if ex is not None:
-        ex.shutdown(wait=wait, cancel_futures=True)
+        ex.shutdown(wait=False, cancel_futures=True)
 
     if wait and running_futures:
         concurrent.futures.wait(running_futures, timeout=timeout_s)
