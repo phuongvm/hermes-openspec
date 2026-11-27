@@ -120,6 +120,9 @@ def test_parse_ref_rejects_invalid(ref):
         ("Verdict: not approved\n", "PENDING"),
         ("The reviewer approved the plan and rejected nothing.\n", "PENDING"),
         ("- **Verdict**: **APPROVED**\n- **Verdict**: **REJECTED**\n", "REJECTED"),
+        ("Verdict: CHANGES_REQUESTED\n", "REJECTED"),
+        ("Verdict: NEEDS_CHANGES\n", "REJECTED"),
+        ("Disposition: CHANGES_REQUESTED\n", "PENDING"),
         ("", "PENDING"),
     ],
 )

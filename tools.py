@@ -2051,186 +2051,116 @@ def openspec_spec_list(args: dict, **kwargs) -> str:
     })
 
 
+_GOVERNANCE_CORE_CACHE: dict[str, Any] = {}
+
+
+def _resolve_governance_core_dir() -> Path:
+    env_core = os.environ.get("HERMES_GOVERNANCE_CORE", "").strip()
+    if env_core:
+        cand = Path(env_core)
+        if (cand / "gate_policy.py").is_file() and (cand / "shell_guard.py").is_file():
+            return cand.resolve()
+        raise ImportError(f"HERMES_GOVERNANCE_CORE set but incomplete: {cand}")
+
+    here = Path(__file__).resolve()
+    for ancestor in (here.parent, *here.parents):
+        cand = ancestor / ".agents" / "plugins" / "hermes-governance" / "core"
+        if (cand / "gate_policy.py").is_file() and (cand / "shell_guard.py").is_file():
+            return cand.resolve()
+
+    sibling = here.parent / "_core"
+    if (sibling / "gate_policy.py").is_file() and (sibling / "shell_guard.py").is_file():
+        return sibling.resolve()
+
+    raise ImportError(
+        "Unable to locate hermes-governance core via HERMES_GOVERNANCE_CORE, "
+        "local monorepo .agents/plugins/hermes-governance/core/, or sibling _core/."
+    )
+
+
+def _load_governance_core() -> Any:
+    """Load canonical stdlib governance core package via 3-rung ladder (fails closed if all 3 fail)."""
+    import importlib.util
+    import sys
+    import types
+
+    core_dir = _resolve_governance_core_dir()
+    cache_key = str(core_dir)
+    if cache_key in _GOVERNANCE_CORE_CACHE:
+        return _GOVERNANCE_CORE_CACHE[cache_key]
+
+    pkg_name = "_hermes_openspec_gov_core"
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(core_dir)]  # type: ignore[attr-defined]
+    pkg.__file__ = str(core_dir / "__init__.py")
+    sys.modules[pkg_name] = pkg
+
+    for sub in ("artifacts_index", "audit_log", "shell_guard", "proof_validator", "gate_policy"):
+        sub_path = core_dir / f"{sub}.py"
+        spec = importlib.util.spec_from_file_location(f"{pkg_name}.{sub}", sub_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load governance core submodule: {sub_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[f"{pkg_name}.{sub}"] = mod
+        spec.loader.exec_module(mod)
+        setattr(pkg, sub, mod)
+
+    _GOVERNANCE_CORE_CACHE[cache_key] = pkg
+    return pkg
+
+
 def _normalize_exe_name(token: str) -> str:
-    cleaned = str(token or "").strip().strip("\"'").replace("\\", "/")
-    if not cleaned:
-        return ""
-    base = cleaned.rsplit("/", 1)[-1].lower()
-    for ext in (".exe", ".cmd", ".bat", ".ps1", ".sh"):
-        if base.endswith(ext):
-            base = base[: -len(ext)]
-            break
-    return base
+    return _load_governance_core().shell_guard.normalize_exe_name(token)
 
 
 def _first_openspec_subcommand(tokens: list[str]) -> str:
-    idx = 0
-    while idx < len(tokens):
-        tok = str(tokens[idx] or "").strip().strip("\"'")
-        if not tok:
-            idx += 1
-            continue
-        if tok in {"-C", "--workdir", "--schema", "--Config"}:
-            idx += 2
-            continue
-        if tok.startswith("-"):
-            idx += 1
-            continue
-        return tok.lower()
-    return ""
-
-
-def _tokens_invoke_openspec_archive(tokens: list[str]) -> bool:
-    if not tokens:
-        return False
-    idx = 0
-    while idx < len(tokens):
-        raw = str(tokens[idx] or "").strip()
-        if not raw or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
-            idx += 1
-            continue
-        exe = _normalize_exe_name(raw)
-        if exe in {"env", "nohup", "sudo", "command", "builtin", "time"}:
-            idx += 1
-            continue
-        if exe == "npx":
-            idx += 1
-            while idx < len(tokens) and str(tokens[idx]).startswith("-"):
-                idx += 1
-            if idx < len(tokens) and _normalize_exe_name(tokens[idx]) == "openspec":
-                sub = _first_openspec_subcommand(tokens[idx + 1 :])
-                return sub in {"archive", "bulk-archive"}
-            return False
-        if exe in {"bash", "sh", "zsh", "dash", "cmd", "pwsh", "powershell"}:
-            # Unwrap inline shell -c / /c command strings
-            for sub_tok in tokens[idx + 1 :]:
-                cleaned_sub = str(sub_tok).strip()
-                if len(cleaned_sub) >= 2 and cleaned_sub[0] == cleaned_sub[-1] and cleaned_sub[0] in "\"'":
-                    cleaned_sub = cleaned_sub[1:-1]
-                if _is_raw_openspec_archive_command(cleaned_sub):
-                    return True
-            return False
-        if exe.startswith("python"):
-            rest_joined = " ".join(str(t) for t in tokens[idx + 1 :])
-            if _is_raw_openspec_archive_code(rest_joined):
-                return True
-            return False
-        if exe == "openspec":
-            sub = _first_openspec_subcommand(tokens[idx + 1 :])
-            return sub in {"archive", "bulk-archive"}
-        return False
-    return False
-
-
-_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||;|\||\r?\n)+")
-_SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
-
-
-def _split_shell_tokens(segment: str) -> list[str]:
-    import shlex
-
-    normalized = segment.replace("\\", "/")
-    try:
-        return shlex.split(normalized, posix=True)
-    except ValueError:
-        return [t.strip("\"'") for t in segment.split() if t.strip()]
+    hit = _load_governance_core().shell_guard.inspect_openspec_subcommand(tokens)
+    return hit.split(" ", 1)[1] if hit and " " in hit else ""
 
 
 def _is_raw_openspec_archive_command(command: str) -> bool:
-    text = str(command or "").strip()
-    if not text:
-        return False
-    for m in _SUBSHELL_RE.finditer(text):
-        inner = m.group(1) or m.group(2) or ""
-        if _is_raw_openspec_archive_command(inner):
-            return True
-    for seg in _SHELL_SPLIT_RE.split(text):
-        seg_str = seg.strip()
-        if not seg_str:
-            continue
-        tokens = _split_shell_tokens(seg_str)
-        if _tokens_invoke_openspec_archive(tokens):
-            return True
-    if ("subprocess" in text or "os.system" in text or "os.popen" in text) and _is_raw_openspec_archive_code(text):
-        return True
-    return False
-
-
-def _ast_node_strings(node: Any) -> list[str]:
-    import ast
-
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value]
-    if isinstance(node, ast.JoinedStr):
-        parts: list[str] = []
-        for val in node.values:
-            if isinstance(val, ast.Constant) and isinstance(val.value, str):
-                parts.append(val.value)
-            else:
-                parts.append("placeholder")
-        return ["".join(parts)]
-    if isinstance(node, (ast.List, ast.Tuple)):
-        out: list[str] = []
-        for elt in node.elts:
-            out.extend(_ast_node_strings(elt))
-        return out
-    return []
+    return _load_governance_core().shell_guard.find_denied_openspec_archive(str(command or "")) is not None
 
 
 def _is_raw_openspec_archive_code(code: str) -> bool:
-    import ast
+    return _load_governance_core().shell_guard.inspect_python_code_for_openspec_archive(str(code or "")) is not None
 
-    raw = str(code or "").strip()
-    if not raw:
-        return False
-    try:
-        tree = ast.parse(raw)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func_name = ""
-            if isinstance(node.func, ast.Name):
-                func_name = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                base = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
-                func_name = f"{base}.{node.func.attr}" if base else node.func.attr
 
-            all_args = list(node.args) + [kw.value for kw in node.keywords if kw.value is not None]
-            if func_name.endswith("openspec_cli"):
-                for arg_node in all_args:
-                    if isinstance(arg_node, ast.Dict):
-                        for k, v in zip(arg_node.keys, arg_node.values):
-                            if isinstance(k, ast.Constant) and k.value in ("command", "args"):
-                                strs = _ast_node_strings(v)
-                                if len(strs) == 1 and _first_openspec_subcommand(_split_shell_tokens(strs[0])) in {"archive", "bulk-archive"}:
-                                    return True
-                                if len(strs) > 1 and _first_openspec_subcommand(strs) in {"archive", "bulk-archive"}:
-                                    return True
-                    else:
-                        for s in _ast_node_strings(arg_node):
-                            if _first_openspec_subcommand(_split_shell_tokens(s)) in {"archive", "bulk-archive"}:
-                                return True
-            if any(
-                func_name == target or func_name.endswith("." + target)
-                for target in ("run", "Popen", "call", "check_call", "check_output", "system", "popen", "terminal")
-            ):
-                for arg_node in all_args:
-                    if isinstance(arg_node, (ast.List, ast.Tuple)):
-                        tokens = _ast_node_strings(arg_node)
-                        if _tokens_invoke_openspec_archive(tokens):
-                            return True
-                    else:
-                        for s in _ast_node_strings(arg_node):
-                            if _is_raw_openspec_archive_command(s):
-                                return True
-    except SyntaxError:
-        if re.search(
-            r"(?:subprocess\.\w+|os\.(?:system|popen))\s*\([^)]*openspec(?:\.exe|\.cmd)?['\"\s,]+archive\b",
-            raw,
-            re.IGNORECASE | re.DOTALL,
-        ):
-            return True
-    return False
+def _resolve_guard_base_workspace(args: dict[str, Any], kwargs: dict[str, Any]) -> Path:
+    for raw in (args.get("workdir"), kwargs.get("workdir")):
+        s = str(raw or "").strip()
+        if s:
+            p = Path(s).expanduser()
+            if p.is_dir():
+                return p.resolve()
+    return Path.cwd()
+
+
+def _emit_hermes_guard_audit(
+    gov_core: Any,
+    *,
+    tool_name: str,
+    decision: dict[str, Any],
+    started: float,
+    kwargs: dict[str, Any],
+) -> None:
+    import time
+
+    latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    gov_core.audit_log.emit_audit_event(
+        {
+            "runtime": "hermes",
+            "hook_event": "pre_tool_call",
+            "correlation_id": str(kwargs.get("session_id") or kwargs.get("task_id") or ""),
+            "agent_role": str(os.environ.get("HERMES_PROFILE") or "default"),
+            "tool_name": tool_name,
+            "gate_id": decision.get("gate_id", ""),
+            "decision": decision.get("decision", "allow"),
+            "reason_code": decision.get("reason_code", ""),
+            "latency_ms": latency_ms,
+        },
+        hermes_home=gov_core.audit_log.resolve_hermes_home(anchor=Path(__file__)),
+    )
 
 
 def _openspec_pre_tool_call_guard(
@@ -2238,7 +2168,10 @@ def _openspec_pre_tool_call_guard(
     args: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | None:
-    """Global pre_tool_call hook blocking raw `openspec archive` across terminal, execute_code, openspec_cli, and tool_call."""
+    """Global pre_tool_call hook enforcing Tier 1 Gates 1A, 2, 3, and 4 via canonical governance core."""
+    import time
+
+    started = time.perf_counter()
     name = str(tool_name or kwargs.get("function_name") or "").strip()
     if ":" in name:
         name = name.split(":")[-1]
@@ -2253,39 +2186,101 @@ def _openspec_pre_tool_call_guard(
                     sub_res = _openspec_pre_tool_call_guard(
                         tool_name=str(entry.get("name") or ""),
                         args=entry.get("arguments") if isinstance(entry.get("arguments"), dict) else {},
+                        **kwargs,
                     )
                     if sub_res and sub_res.get("action") == "block":
                         return sub_res
         return None
+
+    gated_tools = {
+        "openspec_cli",
+        "terminal",
+        "bash",
+        "shell",
+        "execute_code",
+        "write_file",
+        "patch",
+        "crew_card_create",
+        "delegate_task",
+    }
+    if lower not in gated_tools:
+        return None
+
+    try:
+        gov_core = _load_governance_core()
+    except Exception as exc:
+        return {"action": "block", "message": f"Governance core unavailable (fail-closed): {exc}"}
+
+    gate_policy = gov_core.gate_policy
+    shell_guard = gov_core.shell_guard
+    base_ws = _resolve_guard_base_workspace(payload, kwargs)
 
     if lower == "openspec_cli":
         raw_cmd = payload.get("command")
         raw_args = payload.get("args")
         tokens: list[str] = []
         if isinstance(raw_cmd, str) and raw_cmd.strip():
-            tokens.extend(_split_shell_tokens(raw_cmd))
+            segs = shell_guard.split_command_segments(raw_cmd)
+            tokens.extend(segs[0] if segs else [])
         elif isinstance(raw_cmd, list):
             tokens.extend(str(x) for x in raw_cmd)
         if isinstance(raw_args, list):
             tokens.extend(str(x) for x in raw_args)
         elif isinstance(raw_args, str) and raw_args.strip():
-            tokens.extend(_split_shell_tokens(raw_args))
-        if tokens and _normalize_exe_name(tokens[0]) == "openspec":
-            tokens = tokens[1:]
-        if _first_openspec_subcommand(tokens) in {"archive", "bulk-archive"}:
+            segs = shell_guard.split_command_segments(raw_args)
+            tokens.extend(segs[0] if segs else [])
+        dec = gate_policy.evaluate_gate_3_archive_fence(kind="openspec_cli", tokens=tokens)
+        _emit_hermes_guard_audit(gov_core, tool_name=lower, decision=dec, started=started, kwargs=kwargs)
+        if dec["decision"] == "deny":
             return {"action": "block", "message": _RAW_ARCHIVE_BLOCK_MESSAGE}
         return None
 
     if lower in {"terminal", "bash", "shell"}:
         cmd = str(payload.get("command") or "")
-        if _is_raw_openspec_archive_command(cmd):
+        dec = gate_policy.evaluate_gate_3_archive_fence(cmd, kind="shell")
+        _emit_hermes_guard_audit(gov_core, tool_name=lower, decision=dec, started=started, kwargs=kwargs)
+        if dec["decision"] == "deny":
             return {"action": "block", "message": _RAW_ARCHIVE_BLOCK_MESSAGE}
         return None
 
     if lower == "execute_code":
         code = str(payload.get("code") or "")
-        if _is_raw_openspec_archive_code(code):
+        dec = gate_policy.evaluate_gate_3_archive_fence(code, kind="python")
+        _emit_hermes_guard_audit(gov_core, tool_name=lower, decision=dec, started=started, kwargs=kwargs)
+        if dec["decision"] == "deny":
             return {"action": "block", "message": _RAW_ARCHIVE_BLOCK_MESSAGE}
+        return None
+
+    if lower in {"write_file", "patch"}:
+        dec_1a = gate_policy.evaluate_gate_1a_proposal_write(
+            lower,
+            payload,
+            gate_loader=lambda: gov_core.artifacts_index,
+            base_workspace=base_ws,
+        )
+        if dec_1a["decision"] == "deny":
+            _emit_hermes_guard_audit(gov_core, tool_name=lower, decision=dec_1a, started=started, kwargs=kwargs)
+            return {"action": "block", "message": dec_1a["reason"]}
+        dec_4 = gate_policy.evaluate_gate_4_skill_quarantine(
+            lower,
+            payload,
+            base_workspace=base_ws,
+        )
+        _emit_hermes_guard_audit(gov_core, tool_name=lower, decision=dec_4, started=started, kwargs=kwargs)
+        if dec_4["decision"] == "deny":
+            return {"action": "block", "message": dec_4["reason"]}
+        return None
+
+    if lower in {"crew_card_create", "delegate_task"}:
+        dec_2 = gate_policy.evaluate_gate_2_worker_spawn(
+            lower,
+            payload,
+            gate_loader=lambda: gov_core.artifacts_index,
+            base_workspace=base_ws,
+        )
+        _emit_hermes_guard_audit(gov_core, tool_name=lower, decision=dec_2, started=started, kwargs=kwargs)
+        if dec_2["decision"] == "deny":
+            return {"action": "block", "message": dec_2["reason"]}
         return None
 
     return None
@@ -2301,8 +2296,6 @@ def openspec_cli(args: dict, **kwargs) -> str:
 
     Gated by ``check_fn`` — only appears when the openspec binary is available.
     """
-    import shlex
-
     veto = _openspec_pre_tool_call_guard(tool_name="openspec_cli", args=args)
     if veto and veto.get("action") == "block":
         msg = str(veto.get("message") or _RAW_ARCHIVE_BLOCK_MESSAGE)
@@ -2318,12 +2311,12 @@ def openspec_cli(args: dict, **kwargs) -> str:
     if not raw_command:
         return _error("command is required (e.g. 'status --change my-change')")
 
-    try:
-        cmd_parts = shlex.split(raw_command)
-    except ValueError:
-        cmd_parts = raw_command.split()
+    shell_guard = _load_governance_core().shell_guard
+    segs = shell_guard.split_command_segments(raw_command)
+    cmd_parts = segs[0] if segs else raw_command.split()
+    check_parts = cmd_parts[1:] if (cmd_parts and shell_guard.normalize_exe_name(cmd_parts[0]) == "openspec") else cmd_parts
 
-    if _first_openspec_subcommand(cmd_parts) in {"archive", "bulk-archive"}:
+    if shell_guard.inspect_openspec_subcommand(check_parts) is not None:
         return json.dumps(
             {"ok": False, "error": _RAW_ARCHIVE_BLOCK_MESSAGE, "action": "block", "message": _RAW_ARCHIVE_BLOCK_MESSAGE}
         )
