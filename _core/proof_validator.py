@@ -17,7 +17,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import shell_guard
+if __package__:
+    from . import shell_guard
+else:  # Direct CLI script invocation: python ... core/proof_validator.py --tasks ...
+    _here = str(Path(__file__).resolve().parent)
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    import shell_guard  # type: ignore[no-redef]
 
 _TASK_RE = re.compile(r"^\s*[-*+]\s*\[\s\]\s+(?P<text>.+?)\s*$")
 _DONE_TASK_RE = re.compile(r"^\s*[-*+]\s*\[[xX]\]\s+")
@@ -163,11 +169,27 @@ def _check_posix_syntax(
     *,
     timeout_s: float = 5.0,
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """Validate POSIX shell snippets via `bash -n`."""
+    """Validate POSIX shell snippets via batched `bash -n` (single invocation on clean tasks)."""
     if not snippets:
         return True, []
     bash_bin = shutil.which("bash") or shutil.which("sh")
     if not bash_bin:
+        return False, []
+
+    batched_script = "\n".join(str(item["code"]) for item in snippets) + "\n"
+    try:
+        batch_proc = subprocess.run(
+            [bash_bin, "-n"],
+            input=batched_script,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_s,
+            check=False,
+        )
+        if batch_proc.returncode == 0:
+            return True, []
+    except Exception:
         return False, []
 
     errors: list[dict[str, Any]] = []
