@@ -17,10 +17,12 @@ dashboard first observes a change so OpenSpec files remain untouched.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -37,11 +39,21 @@ def db_path() -> Path:
     return get_hermes_home() / "openspec.db"
 
 
-def _connect() -> sqlite3.Connection:
-    path = db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=10.0)
-    conn.row_factory = sqlite3.Row
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_READY: dict[str, tuple[int, int]] = {}
+
+
+def _file_identity(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return (int(st.st_ctime_ns), int(st.st_ino))
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute(
@@ -75,7 +87,37 @@ def _connect() -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_change_sequence_source_position ON change_sequence(source_id, position)"
     )
-    return conn
+    if conn.in_transaction:
+        conn.commit()
+
+
+def _connect() -> sqlite3.Connection:
+    path = db_path()
+    key = str(path.resolve(strict=False))
+    ident = _file_identity(path)
+    if ident is not None and _SCHEMA_READY.get(key) == ident:
+        conn = sqlite3.connect(str(path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    with _SCHEMA_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path), timeout=10.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            ident_locked = _file_identity(path)
+            if ident_locked is not None and _SCHEMA_READY.get(key) == ident_locked:
+                conn.execute("PRAGMA busy_timeout=10000")
+                return conn
+            _init_schema(conn)
+            post_ident = _file_identity(path)
+            if post_ident is not None:
+                _SCHEMA_READY[key] = post_ident
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
 
 def _ensure_change_sequence_columns(conn: sqlite3.Connection) -> None:
@@ -126,7 +168,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 def list_sources() -> list[dict[str, Any]]:
     """All registered sources, oldest first."""
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         rows = conn.execute(
             "SELECT * FROM openspec_sources ORDER BY created_at ASC"
         ).fetchall()
@@ -137,7 +179,7 @@ def get_source(token: str) -> Optional[dict[str, Any]]:
     token = (token or "").strip()
     if not token:
         return None
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         row = conn.execute(
             "SELECT * FROM openspec_sources WHERE token = ?", (token,)
         ).fetchone()
@@ -176,7 +218,7 @@ def change_token(change_name: str) -> str:
 
 def get_source_by_path(path: str) -> Optional[dict[str, Any]]:
     normalized = str(Path(path).expanduser())
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         row = conn.execute(
             "SELECT * FROM openspec_sources WHERE path = ?", (normalized,)
         ).fetchone()
@@ -186,7 +228,7 @@ def get_source_by_path(path: str) -> Optional[dict[str, Any]]:
 def add_source(path: str, name: str = "") -> dict[str, Any]:
     """Register a source. Raises ValueError if the path is already registered."""
     normalized = str(Path(path).expanduser())
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         existing = conn.execute(
             "SELECT * FROM openspec_sources WHERE path = ?", (normalized,)
         ).fetchone()
@@ -210,7 +252,7 @@ def update_source(token: str, *, path: str, name: str = "") -> Optional[dict[str
     normalized = str(Path(path).expanduser())
     if not token or not normalized:
         return None
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         current = conn.execute(
             "SELECT * FROM openspec_sources WHERE token = ?", (token,)
         ).fetchone()
@@ -237,7 +279,7 @@ def remove_source(token: str) -> bool:
     token = (token or "").strip()
     if not token:
         return False
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         cur = conn.execute("DELETE FROM openspec_sources WHERE token = ?", (token,))
         conn.execute("DELETE FROM change_sequence WHERE source_id = ?", (token,))
         conn.commit()
@@ -248,8 +290,8 @@ def ensure_change_sequence(source_id: str, change_names: list[str]) -> dict[str,
     """Ensure dashboard-local sequence rows exist for observed changes.
 
     Existing positions are preserved. Newly observed change folders append after
-    the current max position in the order provided by the scanner. This keeps
-    sequencing out of OpenSpec files and avoids parsing naming conventions.
+    the current max position in the order provided by the scanner. Performs zero
+    INSERT or commit calls when all change names already have rows.
     """
     source_id = (source_id or "").strip()
     names: list[str] = []
@@ -263,13 +305,14 @@ def ensure_change_sequence(source_id: str, change_names: list[str]) -> dict[str,
         return {}
 
     now = time.time()
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         rows = conn.execute(
             "SELECT change_name, group_id, position, depends_on, first_seen_at, updated_at FROM change_sequence WHERE source_id = ?",
             (source_id,),
         ).fetchall()
         existing = {r["change_name"]: r for r in rows}
         max_pos = max((int(r["position"]) for r in rows), default=0)
+        inserted = 0
         for name in names:
             if name in existing:
                 continue
@@ -278,11 +321,13 @@ def ensure_change_sequence(source_id: str, change_names: list[str]) -> dict[str,
                 "INSERT INTO change_sequence (source_id, change_name, position, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (source_id, name, max_pos, now, now),
             )
-        conn.commit()
-        rows = conn.execute(
-            "SELECT change_name, group_id, position, depends_on, first_seen_at, updated_at FROM change_sequence WHERE source_id = ?",
-            (source_id,),
-        ).fetchall()
+            inserted += 1
+        if inserted > 0:
+            conn.commit()
+            rows = conn.execute(
+                "SELECT change_name, group_id, position, depends_on, first_seen_at, updated_at FROM change_sequence WHERE source_id = ?",
+                (source_id,),
+            ).fetchall()
 
     wanted = set(names)
     return {
@@ -298,7 +343,7 @@ def get_change_sequence(source_id: str, change_names: list[str] | None = None) -
     if not source_id:
         return {}
     names = {str(name or "").strip() for name in (change_names or []) if str(name or "").strip()}
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         rows = conn.execute(
             "SELECT change_name, group_id, position, depends_on, first_seen_at, updated_at FROM change_sequence WHERE source_id = ? ORDER BY position ASC, change_name ASC",
             (source_id,),
@@ -331,7 +376,7 @@ def set_change_sequence(
         return {}
     deps = dependencies or {}
     now = time.time()
-    with _connect() as conn:
+    with contextlib.closing(_connect()) as conn:
         existing_rows = conn.execute(
             "SELECT change_name, first_seen_at FROM change_sequence WHERE source_id = ?",
             (source_id,),

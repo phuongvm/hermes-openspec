@@ -30,12 +30,14 @@ session cookie set when you load the dashboard HTML).
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import contextlib
-import copy
-import atexit
 import difflib
+import hashlib
 import importlib.util
+import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -45,7 +47,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 # ---------------------------------------------------------------------------
@@ -468,6 +470,66 @@ def _idea_summary(path: Path, source_id: str) -> Optional[dict[str, Any]]:
     }
 
 
+_ARCHIVE_CACHE_LOCK = threading.Lock()
+_ARCHIVE_SUMMARY_CACHE: dict[str, tuple[tuple[int, ...], Optional[dict[str, Any]], list[dict[str, Any]]]] = {}
+_ARCHIVE_CACHE_MAX = 4096
+
+
+def _norm_path_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve(strict=False)))
+
+
+def _archive_dir_sig(path: Path) -> tuple[int, ...]:
+    return (
+        *_stat_file_sig(path),
+        *_stat_file_sig(path / "proposal.md"),
+        *_stat_file_sig(path / "tasks.md"),
+        *_stat_file_sig(path / "design.md"),
+        *_stat_file_sig(path / "specs"),
+        *_stat_file_sig(path / "explorations"),
+        *_stat_file_sig(path / "reviews"),
+    )
+
+
+def _archived_change_bundle(
+    path: Path,
+    source_id: str,
+) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+    if not path.is_dir():
+        return None, []
+    cache_key = f"{_norm_path_key(path)}::{source_id}"
+    sig = _archive_dir_sig(path)
+    with _ARCHIVE_CACHE_LOCK:
+        cached = _ARCHIVE_SUMMARY_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            tmpl, exps = cached[1], cached[2]
+            if tmpl is None:
+                return None, []
+            summary_copy = dict(tmpl)
+            if summary_copy.get("taskStats") is not None:
+                summary_copy["taskStats"] = dict(summary_copy["taskStats"])
+            return summary_copy, [dict(e) for e in exps]
+
+    summary = _change_summary(path, source_id, archived=True)
+    if summary is None:
+        exps: list[dict[str, Any]] = []
+        stored_summary: Optional[dict[str, Any]] = None
+    else:
+        exps = _artifacts.scan_change_explorations(path, _change_token)
+        stored_summary = dict(summary)
+        if stored_summary.get("taskStats") is not None:
+            stored_summary["taskStats"] = dict(stored_summary["taskStats"])
+
+    with _ARCHIVE_CACHE_LOCK:
+        if len(_ARCHIVE_SUMMARY_CACHE) >= _ARCHIVE_CACHE_MAX:
+            _ARCHIVE_SUMMARY_CACHE.pop(next(iter(_ARCHIVE_SUMMARY_CACHE)), None)
+        _ARCHIVE_SUMMARY_CACHE[cache_key] = (sig, stored_summary, [dict(e) for e in exps])
+
+    if summary is None:
+        return None, []
+    return summary, [dict(e) for e in exps]
+
+
 def _scan(root: Path, source_id: str, crew: Optional[_CrewLinker] = None) -> Optional[dict[str, Any]]:
     crew = crew or _CrewLinker()
     openspec_root = root / "openspec"
@@ -476,6 +538,8 @@ def _scan(root: Path, source_id: str, crew: Optional[_CrewLinker] = None) -> Opt
     changes: list[dict[str, Any]] = []
     ideas: list[dict[str, Any]] = []
     specs: list[dict[str, Any]] = []
+    active_change_dirs: list[Path] = []
+    archived_exp_by_name: list[tuple[str, list[dict[str, Any]]]] = []
 
     changes_root = openspec_root / "changes"
     if changes_root.is_dir():
@@ -486,15 +550,18 @@ def _scan(root: Path, source_id: str, crew: Optional[_CrewLinker] = None) -> Opt
                 change = _change_summary(child, source_id)
                 if change is not None:
                     changes.append(change)
+                    active_change_dirs.append(child)
         except OSError:
             pass
         archive_root = changes_root / "archive"
         if archive_root.is_dir():
             try:
                 for child in sorted(archive_root.iterdir(), key=lambda item: item.name.lower()):
-                    change = _change_summary(child, source_id, archived=True)
+                    change, arch_exps = _archived_change_bundle(child, source_id)
                     if change is not None:
                         changes.append(change)
+                        if arch_exps:
+                            archived_exp_by_name.append((child.name, arch_exps))
             except OSError:
                 pass
 
@@ -523,10 +590,11 @@ def _scan(root: Path, source_id: str, crew: Optional[_CrewLinker] = None) -> Opt
         except OSError:
             pass
 
-    change_dirs = [
-        d for d, _archived in _artifacts.iter_change_dirs(root)
-    ]
-    explorations = _artifacts.scan_explorations(root, change_dirs, _change_token)
+    active_change_dirs.sort()
+    explorations = _artifacts.scan_explorations(root, active_change_dirs, _change_token)
+    for _arch_name, arch_exps in sorted(archived_exp_by_name, key=lambda pair: pair[0]):
+        explorations.extend(arch_exps)
+
     for change in changes:
         change["crewCards"] = crew.for_change(str(change["name"]), str(change["token"]))
         _promote_for_crew_activity(change)
@@ -535,7 +603,8 @@ def _scan(root: Path, source_id: str, crew: Optional[_CrewLinker] = None) -> Opt
             exploration["scope"], exploration["filename"], exploration["token"]
         )
 
-    if _registry is not None and hasattr(_registry, "ensure_change_sequence"):
+    is_adhoc_cwd = str(source_id).startswith("cwd:")
+    if _registry is not None and not is_adhoc_cwd and hasattr(_registry, "ensure_change_sequence"):
         try:
             sequence = _registry.ensure_change_sequence(source_id, [str(ch.get("name") or "") for ch in changes])
             for change in changes:
@@ -1111,10 +1180,13 @@ def _get_sources_cache_executor() -> concurrent.futures.ThreadPoolExecutor:
             )
         return _SOURCES_CACHE_EXECUTOR
 
-_SOURCES_FRESH_TTL_S = 5.0
+_SOURCES_FRESH_TTL_S = 30.0
 _SOURCES_COLD_TIMEOUT_S = 10.0
 _SOURCES_SWR_SOFT_DEADLINE_S = 2.0
-_SOURCES_MAX_STALE_S = 30.0
+_SOURCES_MAX_STALE_S = 120.0
+_UNREGISTERED_CWD_MAX = 32
+_UNREGISTERED_CWD_LOCK = threading.Lock()
+_UNREGISTERED_CWD_CACHE: dict[tuple[str, str], tuple[float, tuple[Any, ...], dict[str, Any]]] = {}
 
 
 def _stat_file_sig(path: Path) -> tuple[int, int]:
@@ -1125,38 +1197,121 @@ def _stat_file_sig(path: Path) -> tuple[int, int]:
         return (-1, -1)
 
 
+def _kanban_tree_sig(hermes_home: Path) -> list[Any]:
+    sig: list[Any] = [*_stat_file_sig(hermes_home / "kanban.db")]
+    boards_dir = hermes_home / "kanban" / "boards"
+    sig.extend(_stat_file_sig(boards_dir))
+    if boards_dir.is_dir():
+        try:
+            for board in sorted(boards_dir.iterdir(), key=lambda b: b.name.lower()):
+                if board.is_dir():
+                    sig.extend([board.name, *_stat_file_sig(board / "kanban.db")])
+        except OSError:
+            pass
+    return sig
+
+
+def _single_openspec_root_sig(root: Path) -> list[Any]:
+    os_root = root / "openspec"
+    sig: list[Any] = [
+        str(os_root),
+        *_stat_file_sig(os_root),
+        *_stat_file_sig(os_root / "changes"),
+        *_stat_file_sig(os_root / "specs"),
+        *_stat_file_sig(os_root / "ideas"),
+    ]
+    changes_dir = os_root / "changes"
+    if changes_dir.is_dir():
+        try:
+            for child in sorted(changes_dir.iterdir(), key=lambda c: c.name.lower()):
+                if child.is_dir() and not child.name.startswith("."):
+                    sig.extend([
+                        str(child),
+                        *_stat_file_sig(child),
+                        *_stat_file_sig(child / "tasks.md"),
+                        *_stat_file_sig(child / "proposal.md"),
+                    ])
+        except OSError as exc:
+            import logging
+            logging.getLogger("openspec.dashboard").debug("change dir walk stat error: %s", exc)
+    return sig
+
+
 def _sources_tree_signature(hermes_home: Path, registered: Optional[list[dict[str, Any]]] = None) -> tuple:
     db_path = hermes_home / "openspec.db"
-    sig: list[Any] = [str(db_path), *_stat_file_sig(db_path)]
+    sig: list[Any] = [str(db_path), *_stat_file_sig(db_path), *_kanban_tree_sig(hermes_home)]
     if registered is None:
         registered = _registered_sources()
     for s in registered:
         raw_p = s.get("path")
         if raw_p:
             root = Path(raw_p).expanduser()
-            os_root = root / "openspec"
-            sig.extend([
-                str(os_root),
-                *_stat_file_sig(os_root),
-                *_stat_file_sig(os_root / "changes"),
-                *_stat_file_sig(os_root / "specs"),
-                *_stat_file_sig(os_root / "ideas"),
-            ])
-            changes_dir = os_root / "changes"
-            if changes_dir.is_dir():
-                try:
-                    for child in sorted(changes_dir.iterdir(), key=lambda c: c.name.lower()):
-                        if child.is_dir() and not child.name.startswith("."):
-                            sig.extend([
-                                str(child),
-                                *_stat_file_sig(child),
-                                *_stat_file_sig(child / "tasks.md"),
-                                *_stat_file_sig(child / "proposal.md"),
-                            ])
-                except OSError as exc:
-                    import logging
-                    logging.getLogger("openspec.dashboard").debug("change dir walk stat error: %s", exc)
+            sig.extend(_single_openspec_root_sig(root))
     return tuple(sig)
+
+
+def _serialize_json_bytes(payload: dict[str, Any]) -> tuple[bytes, str]:
+    body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(body_bytes).hexdigest()[:32]}"'
+    return body_bytes, etag
+
+
+def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
+    if not if_none_match or not etag:
+        return False
+    raw = if_none_match.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target = etag[2:] if etag.startswith("W/") else etag
+    target_bare = target.strip('"')
+    for token in raw.split(","):
+        cand = token.strip()
+        if not cand:
+            continue
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == target or cand.strip('"') == target_bare:
+            return True
+    return False
+
+
+class _SourcesSnapshot:
+    __slots__ = (
+        "payload",
+        "body_bytes",
+        "etag",
+        "registered",
+        "db_sig",
+        "sources_by_norm_root",
+        "cwd_cache",
+        "cwd_lock",
+    )
+
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        *,
+        registered: Optional[list[dict[str, Any]]] = None,
+        db_sig: tuple[int, int] = (-1, -1),
+        sources_by_norm_root: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> None:
+        self.payload = payload
+        self.body_bytes, self.etag = _serialize_json_bytes(payload)
+        self.registered = list(registered) if registered is not None else []
+        self.db_sig = db_sig
+        if sources_by_norm_root is None:
+            by_root: dict[str, dict[str, Any]] = {}
+            for item in payload.get("sources") or []:
+                repo_root = item.get("repoRoot") or item.get("path")
+                if repo_root:
+                    by_root.setdefault(_norm_path_key(Path(str(repo_root))), item)
+            self.sources_by_norm_root = by_root
+        else:
+            self.sources_by_norm_root = sources_by_norm_root
+        self.cwd_cache: dict[Any, tuple[bytes, str]] = {}
+        self.cwd_lock = threading.Lock()
 
 
 class _SourcesCacheEntry:
@@ -1169,6 +1324,7 @@ class _SourcesCacheEntry:
         self.ts: float = 0.0
         self.sig: tuple = ()
         self.value: Optional[dict[str, Any]] = None
+        self.snapshot: Optional[_SourcesSnapshot] = None
         self.in_flight: Optional[concurrent.futures.Future] = None
         self.cancel_event: threading.Event = threading.Event()
         self.last_error: Optional[Exception] = None
@@ -1191,11 +1347,20 @@ def invalidate_sources_cache(hermes_home: Optional[Path] = None) -> None:
             target = Path(hermes_home)
             entries = [e for k, e in _SOURCES_CACHE_ENTRIES.items() if Path(k) == target]
 
+    with _UNREGISTERED_CWD_LOCK:
+        if hermes_home is None:
+            _UNREGISTERED_CWD_CACHE.clear()
+        else:
+            home_key = _norm_path_key(Path(hermes_home))
+            for k in [ck for ck in _UNREGISTERED_CWD_CACHE if ck[0] == home_key]:
+                _UNREGISTERED_CWD_CACHE.pop(k, None)
+
     for entry in entries:
         with entry.lock:
             entry.gen += 1
             entry.state = "EMPTY"
             entry.value = None
+            entry.snapshot = None
             entry.ts = 0.0
             entry.sig = ()
             entry.cancel_event.set()
@@ -1215,11 +1380,18 @@ def shutdown_sources_cache(wait: bool = True, timeout_s: float = 5.0) -> None:
         _SOURCES_CACHE_ENTRIES.clear()
         ex = _SOURCES_CACHE_EXECUTOR
 
+    with _UNREGISTERED_CWD_LOCK:
+        _UNREGISTERED_CWD_CACHE.clear()
+    with _ARCHIVE_CACHE_LOCK:
+        _ARCHIVE_SUMMARY_CACHE.clear()
+
     running_futures: list[concurrent.futures.Future] = []
     for entry in entries:
         with entry.lock:
             entry.gen += 1
             entry.state = "EMPTY"
+            entry.value = None
+            entry.snapshot = None
             entry.cancel_event.set()
             if entry.in_flight is not None:
                 if not entry.in_flight.cancel():
@@ -1249,19 +1421,32 @@ def _run_sources_collector(
         crew = _crew_linker()
         registered = _registered_sources()
         sources_list = []
+        by_norm_root: dict[str, dict[str, Any]] = {}
         for s in registered:
             if cancel_event.is_set():
                 return
-            sources_list.append(_source_payload(s, crew))
+            payload = _source_payload(s, crew)
+            sources_list.append(payload)
+            repo_root = payload.get("repoRoot")
+            if repo_root:
+                by_norm_root.setdefault(_norm_path_key(Path(str(repo_root))), payload)
         if cancel_event.is_set():
             return
         val = {"sources": sources_list}
+        db_sig = _stat_file_sig(home / "openspec.db")
         sig = _sources_tree_signature(home, registered)
+        snap = _SourcesSnapshot(
+            val,
+            registered=registered,
+            db_sig=db_sig,
+            sources_by_norm_root=by_norm_root,
+        )
         if cancel_event.is_set():
             return
         with entry.lock:
             if entry.gen == gen and not cancel_event.is_set():
                 entry.value = val
+                entry.snapshot = snap
                 entry.sig = sig
                 entry.ts = time.time()
                 entry.state = "FRESH"
@@ -1280,7 +1465,16 @@ def _run_sources_collector(
             entry.cond.notify_all()
 
 
-def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
+def _ensure_entry_snapshot_locked(entry: _SourcesCacheEntry) -> Optional[_SourcesSnapshot]:
+    if entry.value is None:
+        entry.snapshot = None
+        return None
+    if entry.snapshot is None or entry.snapshot.payload is not entry.value:
+        entry.snapshot = _SourcesSnapshot(entry.value)
+    return entry.snapshot
+
+
+def _get_cached_sources_snapshot(hermes_home: Path) -> _SourcesSnapshot:
     key = str(hermes_home)
     entry = _get_sources_cache_entry(key)
     deadline = time.time() + _SOURCES_COLD_TIMEOUT_S
@@ -1289,24 +1483,36 @@ def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
         spawn = False
         gen = 0
         cancel_event = entry.cancel_event
-        stale_val: Optional[dict[str, Any]] = None
-        curr_sig = _sources_tree_signature(hermes_home)
+        stale_snap: Optional[_SourcesSnapshot] = None
+
+        curr_db_sig = _stat_file_sig(hermes_home / "openspec.db")
+        with entry.lock:
+            existing_snap = _ensure_entry_snapshot_locked(entry)
+            cached_reg = (
+                existing_snap.registered
+                if (existing_snap is not None and existing_snap.db_sig == curr_db_sig)
+                else None
+            )
+        curr_sig = _sources_tree_signature(hermes_home, cached_reg)
 
         with entry.lock:
             now = time.time()
-            age = (now - entry.ts) if entry.value is not None else float("inf")
+            snap = _ensure_entry_snapshot_locked(entry)
+            age = (now - entry.ts) if snap is not None else float("inf")
 
-            if entry.value is not None and entry.sig != curr_sig:
+            if snap is not None and entry.sig != curr_sig:
                 age = max(age, _SOURCES_FRESH_TTL_S + 0.1)
 
-            if entry.state == "FRESH" and age <= _SOURCES_FRESH_TTL_S and entry.value is not None:
-                return copy.deepcopy(entry.value)
+            if entry.state == "FRESH" and age <= _SOURCES_FRESH_TTL_S and snap is not None:
+                return snap
 
             # Strict no-replacement-while-running
             if entry.in_flight is not None:
                 spawn = False
-            elif entry.state == "EMPTY" or age > _SOURCES_MAX_STALE_S or entry.value is None:
+            elif entry.state == "EMPTY" or age > _SOURCES_MAX_STALE_S or snap is None:
                 entry.state = "COMPUTING_COLD"
+                entry.value = None
+                entry.snapshot = None
                 entry.gen += 1
                 gen = entry.gen
                 entry.cancel_event = threading.Event()
@@ -1314,7 +1520,7 @@ def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
                 entry.last_error = None
                 spawn = True
             elif entry.state == "FRESH":
-                stale_val = entry.value
+                stale_snap = snap
                 entry.state = "STALE_REFRESHING"
                 entry.gen += 1
                 gen = entry.gen
@@ -1336,8 +1542,8 @@ def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
                 entry.in_flight = fut
 
             curr_state = entry.state
-            if stale_val is None:
-                stale_val = entry.value
+            if stale_snap is None:
+                stale_snap = _ensure_entry_snapshot_locked(entry)
 
         if curr_state in ("EMPTY", "COMPUTING_COLD"):
             with entry.lock:
@@ -1362,31 +1568,114 @@ def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
                     err = entry.last_error
                     entry.last_error = None
                     raise err
-                if entry.value is not None:
-                    return copy.deepcopy(entry.value)
+                snap = _ensure_entry_snapshot_locked(entry)
+                if snap is not None:
+                    return snap
                 # Invalidation cleared value while worker was in flight; loop to run replacement
                 continue
         else:
             with entry.lock:
                 if entry.state == "STALE_REFRESHING":
                     entry.cond.wait(timeout=_SOURCES_SWR_SOFT_DEADLINE_S)
-                if entry.state == "FRESH" and entry.value is not None:
-                    return copy.deepcopy(entry.value)
-                if stale_val is not None:
-                    return copy.deepcopy(stale_val)
+                snap = _ensure_entry_snapshot_locked(entry)
+                if entry.state == "FRESH" and snap is not None:
+                    return snap
+                if stale_snap is not None:
+                    return stale_snap
                 raise HTTPException(status_code=503, detail="OpenSpec sources scan unavailable")
 
 
+def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
+    snap = _get_cached_sources_snapshot(hermes_home)
+    return json.loads(snap.body_bytes)
+
+
+def _get_cached_unregistered_session_source(home: Path, nearest: Path) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    home_key = _norm_path_key(home)
+    root_key = _norm_path_key(nearest)
+    cache_key = (home_key, root_key)
+    sig = tuple([*_kanban_tree_sig(home), *_single_openspec_root_sig(nearest)])
+    now = time.time()
+    with _UNREGISTERED_CWD_LOCK:
+        hit = _UNREGISTERED_CWD_CACHE.get(cache_key)
+        if hit is not None and (now - hit[0]) <= _SOURCES_FRESH_TTL_S and hit[1] == sig:
+            return hit[2], sig
+
+    ad_hoc = {
+        "id": f"cwd:{nearest.as_posix()}",
+        "token": _change_token(str(nearest)),
+        "name": nearest.name,
+        "path": str(nearest),
+    }
+    computed = {**_source_payload(ad_hoc, _crew_linker()), "unregistered": True}
+    with _UNREGISTERED_CWD_LOCK:
+        if len(_UNREGISTERED_CWD_CACHE) >= _UNREGISTERED_CWD_MAX:
+            _UNREGISTERED_CWD_CACHE.pop(next(iter(_UNREGISTERED_CWD_CACHE)), None)
+        _UNREGISTERED_CWD_CACHE[cache_key] = (now, sig, computed)
+    return computed, sig
+
+
+def _project_sources_response(home: Path, snap: _SourcesSnapshot, cwd: Optional[str]) -> tuple[bytes, str]:
+    if cwd is None or not str(cwd).strip():
+        return snap.body_bytes, snap.etag
+
+    nearest = _nearest_openspec_root(cwd)
+    if nearest is None:
+        proj_key: Any = "__none__"
+        with snap.cwd_lock:
+            hit = snap.cwd_cache.get(proj_key)
+        if hit is not None:
+            return hit
+        built = _serialize_json_bytes({"sources": snap.payload.get("sources", []), "sessionSource": None})
+        with snap.cwd_lock:
+            if len(snap.cwd_cache) < 64:
+                snap.cwd_cache[proj_key] = built
+        return built
+
+    norm_nearest = _norm_path_key(nearest)
+    matched = snap.sources_by_norm_root.get(norm_nearest)
+    if matched is not None:
+        proj_key = ("reg", norm_nearest)
+        with snap.cwd_lock:
+            hit = snap.cwd_cache.get(proj_key)
+        if hit is not None:
+            return hit
+        built = _serialize_json_bytes({"sources": snap.payload.get("sources", []), "sessionSource": matched})
+        with snap.cwd_lock:
+            if len(snap.cwd_cache) < 64:
+                snap.cwd_cache[proj_key] = built
+        return built
+
+    unreg_source, unreg_sig = _get_cached_unregistered_session_source(home, nearest)
+    proj_key = ("unreg", norm_nearest, unreg_sig)
+    with snap.cwd_lock:
+        hit = snap.cwd_cache.get(proj_key)
+    if hit is not None:
+        return hit
+    built = _serialize_json_bytes({"sources": snap.payload.get("sources", []), "sessionSource": unreg_source})
+    with snap.cwd_lock:
+        if len(snap.cwd_cache) < 64:
+            snap.cwd_cache[proj_key] = built
+    return built
+
+
 @router.get("/sources")
-def list_sources(cwd: Optional[str] = None):
+def list_sources(
+    cwd: Optional[str] = None,
+    if_none_match: Optional[str] = Header(default=None, alias="If-None-Match"),
+):
     home = _hermes_home()
-    cached = _get_cached_sources_payload(home)
-    body: dict[str, Any] = {"sources": cached.get("sources", [])}
-    if cwd is not None and cwd.strip():
-        crew = _crew_linker()
-        registered = _registered_sources()
-        body["sessionSource"] = _session_source(cwd, registered, crew)
-    return body
+    snap = _get_cached_sources_snapshot(home)
+    body_bytes, etag = _project_sources_response(home, snap, cwd)
+    inm = if_none_match if isinstance(if_none_match, str) else None
+    if _etag_matches(inm, etag):
+        return Response(status_code=304, headers={"ETag": etag})
+    return Response(
+        content=body_bytes,
+        status_code=200,
+        media_type="application/json",
+        headers={"ETag": etag},
+    )
 
 
 @router.post("/sources")

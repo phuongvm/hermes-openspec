@@ -102,9 +102,9 @@ def test_stale_while_revalidate_returns_stale_on_slow_refresh(tmp_path, monkeypa
     assert len(first["sources"]) == 1
 
     entry = plugin_api._get_sources_cache_entry(str(hermes_home))
-    # Age past fresh TTL (5.0s)
+    # Age past fresh TTL
     with entry.lock:
-        entry.ts -= 6.0
+        entry.ts -= (plugin_api._SOURCES_FRESH_TTL_S + 1.0)
 
     slow_started = threading.Event()
 
@@ -128,9 +128,9 @@ def test_stale_while_revalidate_returns_stale_on_slow_refresh(tmp_path, monkeypa
     assert 1900.0 <= elapsed_ms < 2350.0
     assert len(stale_resp["sources"]) == 1
 
-    # Age past MAX_STALE_S (30.0s -> 35.0s): stale state must be evicted and never served
+    # Age past MAX_STALE_S: stale state must be evicted and never served
     with entry.lock:
-        entry.ts -= 35.0
+        entry.ts -= (plugin_api._SOURCES_MAX_STALE_S + 5.0)
         assert (time.time() - entry.ts) > plugin_api._SOURCES_MAX_STALE_S
 
 

@@ -1,0 +1,375 @@
+"""Contract and TDD tests for Task 1.1: OpenSpec SWR bytes+ETag cache, ?cwd= projection,
+immutable archive memoization, and zero-commit SQLite read path.
+"""
+
+from __future__ import annotations
+
+import ast
+import ctypes
+import ctypes.wintypes
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import registry
+from dashboard import plugin_api
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+def _read_io_counters() -> tuple[int, int]:
+    """Return (read_ops, read_bytes) for current process on Windows, else (0, 0)."""
+    if os.name != "nt":
+        return (0, 0)
+    counters = _IO_COUNTERS()
+    handle = ctypes.windll.kernel32.GetCurrentProcess()
+    ok = ctypes.windll.kernel32.GetProcessIoCounters(handle, ctypes.byref(counters))
+    if not ok:
+        return (0, 0)
+    return (int(counters.ReadOperationCount), int(counters.ReadTransferCount))
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def _clean_sources_cache():
+    plugin_api.shutdown_sources_cache(wait=True, timeout_s=2.0)
+    plugin_api.invalidate_sources_cache()
+    yield
+    plugin_api.shutdown_sources_cache(wait=True, timeout_s=2.0)
+    plugin_api.invalidate_sources_cache()
+
+
+@pytest.fixture()
+def openspec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    home = tmp_path / "hermes_home"
+    home.mkdir(parents=True, exist_ok=True)
+    db_file = home / "openspec.db"
+    monkeypatch.setattr(registry, "db_path", lambda: db_file)
+    monkeypatch.setattr(plugin_api, "_registry", registry)
+    monkeypatch.setattr(plugin_api, "_hermes_home", lambda: home)
+    monkeypatch.setattr(plugin_api, "_migration_done", True)
+
+    repo = tmp_path / "workspace_root"
+    _write(repo / "openspec" / "changes" / "active-one" / "proposal.md", "# Active One\n")
+    _write(repo / "openspec" / "changes" / "active-one" / "tasks.md", "- [x] Done\n- [ ] Todo\n")
+    _write(
+        repo / "openspec" / "changes" / "archive" / "2026-11-01-arch-a" / "proposal.md",
+        "# Archived Alpha\n",
+    )
+    _write(
+        repo / "openspec" / "changes" / "archive" / "2026-11-01-arch-a" / "tasks.md",
+        "- [x] Step 1\n- [x] Step 2\n",
+    )
+    _write(
+        repo / "openspec" / "changes" / "archive" / "2026-11-01-arch-a" / "explorations" / "exp-a.md",
+        "# Exploration Alpha\n",
+    )
+    _write(
+        repo / "openspec" / "changes" / "archive" / "2026-11-02-arch-b" / "proposal.md",
+        "# Archived Beta\n",
+    )
+    _write(
+        repo / "openspec" / "changes" / "archive" / "2026-11-02-arch-b" / "tasks.md",
+        "- [x] Complete\n",
+    )
+    _write(repo / "openspec" / "specs" / "core" / "spec.md", "# Core Spec\n")
+    _write(repo / "openspec" / "ideas" / "fast-chip.md", "# Fast Chip\n")
+    (repo / "subdir" / "nested").mkdir(parents=True, exist_ok=True)
+
+    unreg = repo / "subproject_unreg"
+    _write(unreg / "openspec" / "changes" / "sub-change" / "proposal.md", "# Sub Change\n")
+    _write(unreg / "openspec" / "changes" / "sub-change" / "tasks.md", "- [ ] Sub task\n")
+
+    plain = tmp_path / "plain_outside"
+    plain.mkdir(parents=True, exist_ok=True)
+
+    source = registry.add_source(str(repo), "workspace")
+    app = FastAPI()
+    app.include_router(plugin_api.router)
+    return {
+        "home": home,
+        "db_file": db_file,
+        "repo": repo,
+        "unreg": unreg,
+        "plain": plain,
+        "source": source,
+        "client": TestClient(app),
+    }
+
+
+def test_ttl_constants_and_ast_no_deepcopy():
+    assert plugin_api._SOURCES_FRESH_TTL_S == 30.0
+    assert plugin_api._SOURCES_MAX_STALE_S == 120.0
+
+    src = Path(plugin_api.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    deepcopy_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "deepcopy")
+            or (isinstance(node.func, ast.Name) and node.func.id == "deepcopy")
+        )
+    ]
+    assert deepcopy_calls == [], f"copy.deepcopy is banned in plugin_api.py, found: {deepcopy_calls}"
+
+
+def test_warm_sources_cwd_projects_from_cache_with_zero_rescans_and_etag_304(
+    openspec_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = openspec_env["client"]
+    repo: Path = openspec_env["repo"]
+
+    # 1. Legacy GET /sources and /sources?cwd= omit sessionSource and emit ETag
+    r_base = client.get("/sources")
+    assert r_base.status_code == 200
+    base_json = r_base.json()
+    assert "sources" in base_json and len(base_json["sources"]) == 1
+    assert "sessionSource" not in base_json
+    base_etag = r_base.headers.get("etag")
+    assert base_etag
+
+    r_304 = client.get("/sources", headers={"If-None-Match": base_etag})
+    assert r_304.status_code == 304
+    assert r_304.content == b""
+    assert r_304.headers.get("etag") == base_etag
+
+    r_blank = client.get("/sources?cwd=%20%20")
+    assert r_blank.status_code == 200
+    assert "sessionSource" not in r_blank.json()
+
+    # 2. First warm ?cwd= projection on registered root (via nested subdirectory)
+    nested_cwd = str(repo / "subdir" / "nested")
+    scan_calls = []
+    crew_calls = []
+    sqlite_calls = []
+
+    orig_scan = plugin_api._scan
+    orig_crew = plugin_api._crew_linker
+    orig_connect = sqlite3.connect
+
+    monkeypatch.setattr(plugin_api, "_scan", lambda *a, **kw: scan_calls.append(1) or orig_scan(*a, **kw))
+    monkeypatch.setattr(plugin_api, "_crew_linker", lambda *a, **kw: crew_calls.append(1) or orig_crew(*a, **kw))
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: sqlite_calls.append(a[0] if a else "") or orig_connect(*a, **kw)
+    )
+
+    r_cwd_1 = client.get("/sources", params={"cwd": nested_cwd})
+    assert r_cwd_1.status_code == 200
+    cwd_body = r_cwd_1.json()
+    assert cwd_body["sessionSource"]["id"] == openspec_env["source"]["id"]
+    assert cwd_body["sessionSource"]["valid"] is True
+    cwd_etag = r_cwd_1.headers.get("etag")
+    assert cwd_etag and cwd_etag != base_etag
+    assert scan_calls == []
+    assert crew_calls == []
+    assert sqlite_calls == []
+
+    # 3. Second warm ?cwd= request: measure GetProcessIoCounters and wall time
+    ops_before, bytes_before = _read_io_counters()
+    t0 = time.perf_counter()
+    r_cwd_2 = client.get("/sources", params={"cwd": nested_cwd})
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    ops_after, bytes_after = _read_io_counters()
+
+    assert r_cwd_2.status_code == 200
+    assert r_cwd_2.content == r_cwd_1.content
+    assert elapsed_ms < 25.0, f"Warm GET /sources?cwd= took {elapsed_ms:.2f}ms (budget < 25ms)"
+    assert (ops_after - ops_before) < 50, f"ReadOps delta {ops_after - ops_before} >= 50"
+    assert (bytes_after - bytes_before) < 1024 * 1024, f"ReadBytes delta {bytes_after - bytes_before} >= 1MB"
+    assert scan_calls == []
+    assert crew_calls == []
+    assert sqlite_calls == []
+
+    # 4. ETag / If-None-Match -> 304 Not Modified (exact and W/ weak form)
+    r_cwd_304 = client.get("/sources", params={"cwd": nested_cwd}, headers={"If-None-Match": cwd_etag})
+    assert r_cwd_304.status_code == 304
+    assert r_cwd_304.content == b""
+    assert r_cwd_304.headers.get("etag") == cwd_etag
+
+    r_cwd_weak = client.get("/sources", params={"cwd": nested_cwd}, headers={"If-None-Match": f"W/{cwd_etag}"})
+    assert r_cwd_weak.status_code == 304
+
+    # 5. Plain non-openspec cwd returns sessionSource: None from cache without scanning
+    r_plain = client.get("/sources", params={"cwd": str(openspec_env["plain"])})
+    assert r_plain.status_code == 200
+    assert r_plain.json()["sessionSource"] is None
+    assert scan_calls == []
+
+
+def test_unregistered_cwd_is_memoized_across_warm_polls(openspec_env, monkeypatch: pytest.MonkeyPatch):
+    client: TestClient = openspec_env["client"]
+    unreg: Path = openspec_env["unreg"]
+
+    # Prime main sources cache first
+    assert client.get("/sources").status_code == 200
+
+    scan_calls = []
+    orig_scan = plugin_api._scan
+    monkeypatch.setattr(plugin_api, "_scan", lambda *a, **kw: scan_calls.append(a[0]) or orig_scan(*a, **kw))
+
+    r1 = client.get("/sources", params={"cwd": str(unreg)})
+    assert r1.status_code == 200
+    ss1 = r1.json()["sessionSource"]
+    assert ss1["unregistered"] is True
+    assert ss1["id"] == f"cwd:{unreg.resolve().as_posix()}"
+    assert len(scan_calls) == 1
+
+    # Warm second poll must reuse memoized unregistered payload without rescanning
+    r2 = client.get("/sources", params={"cwd": str(unreg)})
+    assert r2.status_code == 200
+    assert r2.content == r1.content
+    assert len(scan_calls) == 1
+
+
+def test_immutable_archives_are_memoized_across_cache_refreshes(openspec_env, monkeypatch: pytest.MonkeyPatch):
+    home: Path = openspec_env["home"]
+    repo: Path = openspec_env["repo"]
+    arch_a = repo / "openspec" / "changes" / "archive" / "2026-11-01-arch-a"
+
+    # Cold collection populates _ARCHIVE_SUMMARY_CACHE
+    first = plugin_api._get_cached_sources_payload(home)
+    changes_1 = {c["name"]: c for c in first["sources"][0]["openspec"]["changes"]}
+    assert changes_1["2026-11-01-arch-a"]["title"] == "Archived Alpha"
+    assert changes_1["2026-11-01-arch-a"]["taskStats"] == {"total": 2, "done": 2}
+
+    # Expire the sources cache entry so the next request performs a full collector refresh
+    entry = plugin_api._get_sources_cache_entry(str(home))
+    with entry.lock:
+        entry.ts -= (plugin_api._SOURCES_MAX_STALE_S + 5.0)
+
+    archived_reads: list[Path] = []
+    orig_read_text = Path.read_text
+
+    def spy_read_text(self: Path, *args, **kwargs):
+        if "archive" in self.parts:
+            archived_reads.append(self)
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+
+    second = plugin_api._get_cached_sources_payload(home)
+    changes_2 = {c["name"]: c for c in second["sources"][0]["openspec"]["changes"]}
+    assert changes_2["2026-11-01-arch-a"]["title"] == "Archived Alpha"
+    assert archived_reads == [], f"Expected 0 reads on unchanged archive files, got: {archived_reads}"
+
+    # Mutating an archived proposal.md changes its (mtime_ns, size) signature and refreshes that archive
+    time.sleep(0.01)
+    _write(arch_a / "proposal.md", "# Archived Alpha Updated Title\n")
+    with entry.lock:
+        entry.ts -= (plugin_api._SOURCES_MAX_STALE_S + 5.0)
+
+    third = plugin_api._get_cached_sources_payload(home)
+    changes_3 = {c["name"]: c for c in third["sources"][0]["openspec"]["changes"]}
+    assert changes_3["2026-11-01-arch-a"]["title"] == "Archived Alpha Updated Title"
+    assert any(p.name == "proposal.md" and "2026-11-01-arch-a" in p.parts for p in archived_reads)
+
+
+def test_ensure_change_sequence_executes_zero_inserts_or_commits_when_unchanged(
+    openspec_env, monkeypatch: pytest.MonkeyPatch
+):
+    sid = openspec_env["source"]["id"]
+    first = registry.ensure_change_sequence(sid, ["alpha", "beta"])
+    assert first["alpha"]["position"] == 1
+    assert first["beta"]["position"] == 2
+
+    real_connect = sqlite3.connect
+    executed_sql: list[str] = []
+    commits: list[int] = []
+
+    class _ConnProxy:
+        def __init__(self, inner: sqlite3.Connection):
+            object.__setattr__(self, "_inner", inner)
+
+        def execute(self, sql: str, *args, **kwargs):
+            executed_sql.append(sql.strip())
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            commits.append(1)
+            return self._inner.commit()
+
+        def close(self):
+            return self._inner.close()
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def __setattr__(self, name: str, value):
+            setattr(self._inner, name, value)
+
+    monkeypatch.setattr(registry.sqlite3, "connect", lambda *a, **kw: _ConnProxy(real_connect(*a, **kw)))
+
+    second = registry.ensure_change_sequence(sid, ["alpha", "beta"])
+    assert second == first
+    assert commits == [], f"Expected 0 commits on unchanged sequence lookup, got {len(commits)}"
+    assert not any(sql.upper().startswith("INSERT") for sql in executed_sql), executed_sql
+    assert not any(sql.upper().startswith("CREATE") for sql in executed_sql), executed_sql
+
+
+def test_get_cached_sources_payload_caller_mutation_does_not_corrupt_snapshot(openspec_env):
+    home: Path = openspec_env["home"]
+    p1 = plugin_api._get_cached_sources_payload(home)
+    p1["sources"].clear()
+
+    p2 = plugin_api._get_cached_sources_payload(home)
+    assert len(p2["sources"]) == 1
+
+
+def test_stale_refresh_exception_retains_stale_without_resetting_timestamp(
+    openspec_env, monkeypatch: pytest.MonkeyPatch
+):
+    home: Path = openspec_env["home"]
+    first = plugin_api._get_cached_sources_payload(home)
+    assert len(first["sources"]) == 1
+
+    entry = plugin_api._get_sources_cache_entry(str(home))
+    with entry.lock:
+        entry.ts -= (plugin_api._SOURCES_FRESH_TTL_S + 2.0)
+        ts_before = entry.ts
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("transient scan failure")
+
+    monkeypatch.setattr(plugin_api, "_source_payload", _boom)
+    served = plugin_api._get_cached_sources_payload(home)
+    assert len(served["sources"]) == 1
+
+    # Wait briefly for worker finally block to settle
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        with entry.lock:
+            if entry.in_flight is None:
+                break
+        time.sleep(0.01)
+
+    with entry.lock:
+        assert entry.state == "FRESH"
+        assert entry.ts == ts_before
