@@ -1182,7 +1182,7 @@ def _get_sources_cache_executor() -> concurrent.futures.ThreadPoolExecutor:
 
 _SOURCES_FRESH_TTL_S = 30.0
 _SOURCES_COLD_TIMEOUT_S = 10.0
-_SOURCES_SWR_SOFT_DEADLINE_S = 2.0
+_SOURCES_SWR_SOFT_DEADLINE_S = 0.05
 _SOURCES_MAX_STALE_S = 120.0
 _UNREGISTERED_CWD_MAX = 32
 _UNREGISTERED_CWD_LOCK = threading.Lock()

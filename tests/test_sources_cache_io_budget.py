@@ -119,6 +119,7 @@ def openspec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_ttl_constants_and_ast_no_deepcopy():
     assert plugin_api._SOURCES_FRESH_TTL_S == 30.0
     assert plugin_api._SOURCES_MAX_STALE_S == 120.0
+    assert plugin_api._SOURCES_SWR_SOFT_DEADLINE_S == 0.05
 
     src = Path(plugin_api.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src)
@@ -373,3 +374,66 @@ def test_stale_refresh_exception_retains_stale_without_resetting_timestamp(
     with entry.lock:
         assert entry.state == "FRESH"
         assert entry.ts == ts_before
+
+
+def test_swr_soft_deadline_returns_stale_under_200ms_on_slow_refresh_and_sync_on_fast_refresh(
+    openspec_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = openspec_env["client"]
+    home: Path = openspec_env["home"]
+    repo: Path = openspec_env["repo"]
+    proposal = repo / "openspec" / "changes" / "active-one" / "proposal.md"
+
+    # 1. Prime cache
+    r0 = client.get("/sources")
+    assert r0.status_code == 200
+    changes_0 = {c["name"]: c for c in r0.json()["sources"][0]["openspec"]["changes"]}
+    assert changes_0["active-one"]["title"] == "Active One"
+
+    # 2. Fast (< 50ms) SWR refresh completes synchronously on expiry
+    time.sleep(0.01)
+    _write(proposal, "# Active One Fast Sync\n")
+    entry = plugin_api._get_sources_cache_entry(str(home))
+    with entry.lock:
+        entry.ts -= (plugin_api._SOURCES_FRESH_TTL_S + 1.0)
+
+    r_fast = client.get("/sources")
+    assert r_fast.status_code == 200
+    changes_fast = {c["name"]: c for c in r_fast.json()["sources"][0]["openspec"]["changes"]}
+    assert changes_fast["active-one"]["title"] == "Active One Fast Sync"
+
+    # 3. Slow (> 50ms, e.g. 400ms) SWR refresh returns stale_snap in < 200ms (well under 250ms budget)
+    time.sleep(0.01)
+    _write(proposal, "# Active One Slow Background\n")
+    with entry.lock:
+        entry.ts -= (plugin_api._SOURCES_FRESH_TTL_S + 1.0)
+
+    orig_source_payload = plugin_api._source_payload
+
+    def _slow_source_payload(*args, **kwargs):
+        time.sleep(0.40)
+        return orig_source_payload(*args, **kwargs)
+
+    monkeypatch.setattr(plugin_api, "_source_payload", _slow_source_payload)
+
+    t0 = time.perf_counter()
+    r_stale = client.get("/sources")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert r_stale.status_code == 200
+    assert elapsed_ms < 200.0, f"SWR soft-deadline waited {elapsed_ms:.2f}ms (must be < 200ms to stay within 250ms budget)"
+    changes_stale = {c["name"]: c for c in r_stale.json()["sources"][0]["openspec"]["changes"]}
+    assert changes_stale["active-one"]["title"] == "Active One Fast Sync"
+
+    # Once background collector finishes, subsequent GET /sources serves the refreshed snapshot
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        with entry.lock:
+            if entry.in_flight is None:
+                break
+        time.sleep(0.01)
+
+    r_fresh = client.get("/sources")
+    assert r_fresh.status_code == 200
+    changes_fresh = {c["name"]: c for c in r_fresh.json()["sources"][0]["openspec"]["changes"]}
+    assert changes_fresh["active-one"]["title"] == "Active One Slow Background"

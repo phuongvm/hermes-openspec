@@ -113,7 +113,7 @@ def test_stale_while_revalidate_returns_stale_on_slow_refresh(tmp_path, monkeypa
     def _gated_submit(fn, *args, **kwargs):
         def _wrapper():
             slow_started.set()
-            time.sleep(2.5)
+            time.sleep(0.40)
             return fn(*args, **kwargs)
 
         return orig_submit(_wrapper)
@@ -124,8 +124,8 @@ def test_stale_while_revalidate_returns_stale_on_slow_refresh(tmp_path, monkeypa
     stale_resp = plugin_api._get_cached_sources_payload(hermes_home)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Soft deadline is 2.0s (2000ms); stale response returned around 2000ms (< 2350ms)
-    assert 1900.0 <= elapsed_ms < 2350.0
+    # Soft deadline is 0.05s (50ms < 250ms plugin budget); stale response returned in < 200ms
+    assert 30.0 <= elapsed_ms < 200.0
     assert len(stale_resp["sources"]) == 1
 
     # Age past MAX_STALE_S: stale state must be evicted and never served
