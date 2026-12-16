@@ -127,11 +127,27 @@ def test_stale_while_revalidate_returns_stale_on_slow_refresh(tmp_path, monkeypa
     # Soft deadline is 0.05s (50ms < 250ms plugin budget); stale response returned in < 200ms
     assert 30.0 <= elapsed_ms < 200.0
     assert len(stale_resp["sources"]) == 1
+    assert stale_resp.get("stale") is True
 
-    # Age past MAX_STALE_S: stale state must be evicted and never served
+    # Wait for first refresh to settle, then age past MAX_STALE_S: snapshot is NEVER wiped
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        with entry.lock:
+            if entry.in_flight is None:
+                break
+        time.sleep(0.01)
+
     with entry.lock:
         entry.ts -= (plugin_api._SOURCES_MAX_STALE_S + 5.0)
         assert (time.time() - entry.ts) > plugin_api._SOURCES_MAX_STALE_S
+        assert entry.snapshot is not None
+
+    t1 = time.perf_counter()
+    post_max_stale = plugin_api._get_cached_sources_payload(hermes_home)
+    post_elapsed_ms = (time.perf_counter() - t1) * 1000.0
+    assert post_elapsed_ms < 200.0
+    assert len(post_max_stale["sources"]) == 1
+    assert post_max_stale.get("stale") is True
 
 
 def test_no_replacement_while_running_and_barrier_held_worker(tmp_path, monkeypatch):

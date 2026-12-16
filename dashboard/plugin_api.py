@@ -41,6 +41,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -72,7 +73,7 @@ def _load_registry():
 
 _registry = _load_registry()
 
-router = APIRouter()
+router = APIRouter(on_startup=[lambda: _maybe_warm_sources_on_mount()])
 
 
 # ---------------------------------------------------------------------------
@@ -1182,6 +1183,7 @@ def _get_sources_cache_executor() -> concurrent.futures.ThreadPoolExecutor:
 
 _SOURCES_FRESH_TTL_S = 30.0
 _SOURCES_COLD_TIMEOUT_S = 10.0
+_SOURCES_COLD_SOFT_BUDGET_S = 0.15
 _SOURCES_SWR_SOFT_DEADLINE_S = 0.05
 _SOURCES_MAX_STALE_S = 120.0
 _UNREGISTERED_CWD_MAX = 32
@@ -1328,6 +1330,8 @@ class _SourcesCacheEntry:
         self.in_flight: Optional[concurrent.futures.Future] = None
         self.cancel_event: threading.Event = threading.Event()
         self.last_error: Optional[Exception] = None
+        self.refresh_started_mono: float = 0.0
+        self.cold_started_mono: float = 0.0
 
 
 def _get_sources_cache_entry(key: str) -> _SourcesCacheEntry:
@@ -1363,6 +1367,8 @@ def invalidate_sources_cache(hermes_home: Optional[Path] = None) -> None:
             entry.snapshot = None
             entry.ts = 0.0
             entry.sig = ()
+            entry.refresh_started_mono = 0.0
+            entry.cold_started_mono = 0.0
             entry.cancel_event.set()
             if entry.in_flight is not None:
                 if entry.in_flight.cancel():
@@ -1392,6 +1398,8 @@ def shutdown_sources_cache(wait: bool = True, timeout_s: float = 5.0) -> None:
             entry.state = "EMPTY"
             entry.value = None
             entry.snapshot = None
+            entry.refresh_started_mono = 0.0
+            entry.cold_started_mono = 0.0
             entry.cancel_event.set()
             if entry.in_flight is not None:
                 if not entry.in_flight.cancel():
@@ -1474,10 +1482,58 @@ def _ensure_entry_snapshot_locked(entry: _SourcesCacheEntry) -> Optional[_Source
     return entry.snapshot
 
 
-def _get_cached_sources_snapshot(hermes_home: Path) -> _SourcesSnapshot:
+def warm_sources_cache(hermes_home: Optional[Path] = None) -> bool:
+    """Start non-blocking background warmup when cache entry is cold and idle."""
+    try:
+        home = Path(hermes_home) if hermes_home is not None else _hermes_home()
+    except Exception:
+        return False
+    if not home.is_dir():
+        return False
+    entry = _get_sources_cache_entry(str(home))
+    with entry.lock:
+        if entry.snapshot is not None or entry.value is not None or entry.in_flight is not None:
+            return False
+        entry.state = "COMPUTING_COLD"
+        entry.gen += 1
+        gen = entry.gen
+        entry.cancel_event = threading.Event()
+        cancel_event = entry.cancel_event
+        entry.last_error = None
+        entry.cold_started_mono = time.monotonic()
+        entry.in_flight = _get_sources_cache_executor().submit(
+            _run_sources_collector,
+            entry,
+            gen,
+            cancel_event,
+            home,
+        )
+        return True
+
+
+def _maybe_warm_sources_on_mount() -> bool:
+    try:
+        home = _hermes_home()
+    except Exception:
+        return False
+    if not (home / "openspec.db").is_file():
+        return False
+    return warm_sources_cache(home)
+
+
+def _resolve_cached_sources_snapshot(
+    hermes_home: Path,
+    *,
+    cold_soft_budget_s: Optional[float] = None,
+) -> tuple[Optional[_SourcesSnapshot], Literal["fresh", "stale", "warming"]]:
     key = str(hermes_home)
     entry = _get_sources_cache_entry(key)
-    deadline = time.time() + _SOURCES_COLD_TIMEOUT_S
+    hard_deadline_mono = time.monotonic() + _SOURCES_COLD_TIMEOUT_S
+    soft_deadline_mono = (
+        time.monotonic() + cold_soft_budget_s
+        if cold_soft_budget_s is not None
+        else None
+    )
 
     while True:
         spawn = False
@@ -1497,6 +1553,7 @@ def _get_cached_sources_snapshot(hermes_home: Path) -> _SourcesSnapshot:
 
         with entry.lock:
             now = time.time()
+            now_mono = time.monotonic()
             snap = _ensure_entry_snapshot_locked(entry)
             age = (now - entry.ts) if snap is not None else float("inf")
 
@@ -1504,32 +1561,42 @@ def _get_cached_sources_snapshot(hermes_home: Path) -> _SourcesSnapshot:
                 age = max(age, _SOURCES_FRESH_TTL_S + 0.1)
 
             if entry.state == "FRESH" and age <= _SOURCES_FRESH_TTL_S and snap is not None:
-                return snap
+                return snap, "fresh"
 
-            # Strict no-replacement-while-running
-            if entry.in_flight is not None:
-                spawn = False
-            elif entry.state == "EMPTY" or age > _SOURCES_MAX_STALE_S or snap is None:
-                entry.state = "COMPUTING_COLD"
-                entry.value = None
-                entry.snapshot = None
-                entry.gen += 1
-                gen = entry.gen
-                entry.cancel_event = threading.Event()
-                cancel_event = entry.cancel_event
-                entry.last_error = None
-                spawn = True
-            elif entry.state == "FRESH":
+            # Never wipe an existing snapshot (even when age > _SOURCES_MAX_STALE_S):
+            # trigger background refresh and serve existing snapshot if refresh exceeds soft deadline.
+            if snap is not None:
                 stale_snap = snap
-                entry.state = "STALE_REFRESHING"
-                entry.gen += 1
-                gen = entry.gen
-                entry.cancel_event = threading.Event()
-                cancel_event = entry.cancel_event
-                entry.last_error = None
-                spawn = True
+                if entry.in_flight is None:
+                    entry.state = "STALE_REFRESHING"
+                    entry.gen += 1
+                    gen = entry.gen
+                    entry.cancel_event = threading.Event()
+                    cancel_event = entry.cancel_event
+                    entry.last_error = None
+                    entry.refresh_started_mono = now_mono
+                    spawn = True
             else:
-                spawn = False
+                if entry.in_flight is None:
+                    entry.state = "COMPUTING_COLD"
+                    entry.value = None
+                    entry.snapshot = None
+                    entry.gen += 1
+                    gen = entry.gen
+                    entry.cancel_event = threading.Event()
+                    cancel_event = entry.cancel_event
+                    entry.last_error = None
+                    entry.cold_started_mono = now_mono
+                    spawn = True
+                elif entry.cold_started_mono > 0.0 and (now_mono - entry.cold_started_mono) >= _SOURCES_COLD_TIMEOUT_S:
+                    entry.gen += 1
+                    entry.state = "EMPTY"
+                    entry.cold_started_mono = 0.0
+                    entry.cancel_event.set()
+                    if entry.in_flight.cancel():
+                        entry.in_flight = None
+                    entry.cond.notify_all()
+                    raise HTTPException(status_code=504, detail="OpenSpec sources scan timed out")
 
             if spawn:
                 fut = _get_sources_cache_executor().submit(
@@ -1542,27 +1609,34 @@ def _get_cached_sources_snapshot(hermes_home: Path) -> _SourcesSnapshot:
                 entry.in_flight = fut
 
             curr_state = entry.state
-            if stale_snap is None:
-                stale_snap = _ensure_entry_snapshot_locked(entry)
 
-        if curr_state in ("EMPTY", "COMPUTING_COLD"):
+        if stale_snap is None and curr_state in ("EMPTY", "COMPUTING_COLD"):
             with entry.lock:
                 while (
                     (entry.state == "COMPUTING_COLD" or entry.in_flight is not None)
                     and entry.value is None
                     and entry.last_error is None
                 ):
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
+                    now_mono = time.monotonic()
+                    hard_remaining = hard_deadline_mono - now_mono
+                    if hard_remaining <= 0:
                         entry.gen += 1
                         entry.state = "EMPTY"
+                        entry.cold_started_mono = 0.0
                         entry.cancel_event.set()
                         if entry.in_flight is not None:
                             if entry.in_flight.cancel():
                                 entry.in_flight = None
                         entry.cond.notify_all()
                         raise HTTPException(status_code=504, detail="OpenSpec sources scan timed out")
-                    entry.cond.wait(timeout=remaining)
+                    if soft_deadline_mono is not None:
+                        soft_remaining = soft_deadline_mono - now_mono
+                        if soft_remaining <= 0:
+                            return None, "warming"
+                        wait_s = min(hard_remaining, soft_remaining)
+                    else:
+                        wait_s = hard_remaining
+                    entry.cond.wait(timeout=wait_s)
 
                 if entry.last_error is not None:
                     err = entry.last_error
@@ -1570,24 +1644,39 @@ def _get_cached_sources_snapshot(hermes_home: Path) -> _SourcesSnapshot:
                     raise err
                 snap = _ensure_entry_snapshot_locked(entry)
                 if snap is not None:
-                    return snap
+                    return snap, "fresh"
                 # Invalidation cleared value while worker was in flight; loop to run replacement
                 continue
         else:
             with entry.lock:
-                if entry.state == "STALE_REFRESHING":
-                    entry.cond.wait(timeout=_SOURCES_SWR_SOFT_DEADLINE_S)
+                if entry.state == "STALE_REFRESHING" and entry.in_flight is not None:
+                    elapsed_refresh = max(0.0, time.monotonic() - entry.refresh_started_mono)
+                    remaining_soft = _SOURCES_SWR_SOFT_DEADLINE_S - elapsed_refresh
+                    if remaining_soft > 0.0:
+                        entry.cond.wait(timeout=remaining_soft)
                 snap = _ensure_entry_snapshot_locked(entry)
-                if entry.state == "FRESH" and snap is not None:
-                    return snap
+                if entry.state == "FRESH" and entry.in_flight is None and snap is not None and entry.last_error is None:
+                    return snap, "fresh"
                 if stale_snap is not None:
-                    return stale_snap
+                    return stale_snap, "stale"
+                if snap is not None:
+                    return snap, "stale"
                 raise HTTPException(status_code=503, detail="OpenSpec sources scan unavailable")
 
 
+def _get_cached_sources_snapshot(hermes_home: Path) -> _SourcesSnapshot:
+    snap, _status = _resolve_cached_sources_snapshot(hermes_home, cold_soft_budget_s=None)
+    assert snap is not None
+    return snap
+
+
 def _get_cached_sources_payload(hermes_home: Path) -> dict[str, Any]:
-    snap = _get_cached_sources_snapshot(hermes_home)
-    return json.loads(snap.body_bytes)
+    snap, cache_status = _resolve_cached_sources_snapshot(hermes_home, cold_soft_budget_s=None)
+    assert snap is not None
+    payload = json.loads(snap.body_bytes)
+    if cache_status == "stale":
+        payload["stale"] = True
+    return payload
 
 
 def _get_cached_unregistered_session_source(home: Path, nearest: Path) -> tuple[dict[str, Any], tuple[Any, ...]]:
@@ -1615,12 +1704,24 @@ def _get_cached_unregistered_session_source(home: Path, nearest: Path) -> tuple[
     return computed, sig
 
 
-def _project_sources_response(home: Path, snap: _SourcesSnapshot, cwd: Optional[str]) -> tuple[bytes, str]:
+def _project_sources_response(
+    home: Path,
+    snap: _SourcesSnapshot,
+    cwd: Optional[str],
+    *,
+    stale: bool = False,
+) -> tuple[bytes, str]:
     if cwd is None or not str(cwd).strip():
+        if stale:
+            return _serialize_json_bytes({"sources": snap.payload.get("sources", []), "stale": True})
         return snap.body_bytes, snap.etag
 
     nearest = _nearest_openspec_root(cwd)
     if nearest is None:
+        if stale:
+            return _serialize_json_bytes(
+                {"sources": snap.payload.get("sources", []), "sessionSource": None, "stale": True}
+            )
         proj_key: Any = "__none__"
         with snap.cwd_lock:
             hit = snap.cwd_cache.get(proj_key)
@@ -1635,6 +1736,10 @@ def _project_sources_response(home: Path, snap: _SourcesSnapshot, cwd: Optional[
     norm_nearest = _norm_path_key(nearest)
     matched = snap.sources_by_norm_root.get(norm_nearest)
     if matched is not None:
+        if stale:
+            return _serialize_json_bytes(
+                {"sources": snap.payload.get("sources", []), "sessionSource": matched, "stale": True}
+            )
         proj_key = ("reg", norm_nearest)
         with snap.cwd_lock:
             hit = snap.cwd_cache.get(proj_key)
@@ -1647,6 +1752,10 @@ def _project_sources_response(home: Path, snap: _SourcesSnapshot, cwd: Optional[
         return built
 
     unreg_source, unreg_sig = _get_cached_unregistered_session_source(home, nearest)
+    if stale:
+        return _serialize_json_bytes(
+            {"sources": snap.payload.get("sources", []), "sessionSource": unreg_source, "stale": True}
+        )
     proj_key = ("unreg", norm_nearest, unreg_sig)
     with snap.cwd_lock:
         hit = snap.cwd_cache.get(proj_key)
@@ -1665,16 +1774,37 @@ def list_sources(
     if_none_match: Optional[str] = Header(default=None, alias="If-None-Match"),
 ):
     home = _hermes_home()
-    snap = _get_cached_sources_snapshot(home)
-    body_bytes, etag = _project_sources_response(home, snap, cwd)
+    snap, cache_status = _resolve_cached_sources_snapshot(
+        home,
+        cold_soft_budget_s=_SOURCES_COLD_SOFT_BUDGET_S,
+    )
+    if cache_status == "warming" or snap is None:
+        warming_bytes, _ = _serialize_json_bytes({"sources": [], "warming": True})
+        return Response(
+            content=warming_bytes,
+            status_code=200,
+            media_type="application/json",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Cache": "warming",
+            },
+        )
+    is_stale = cache_status == "stale"
+    body_bytes, etag = _project_sources_response(home, snap, cwd, stale=is_stale)
+    resp_headers: dict[str, str] = {
+        "ETag": etag,
+        "X-Cache": "stale-revalidating" if is_stale else "hit",
+    }
+    if is_stale:
+        resp_headers["Cache-Control"] = "no-store"
     inm = if_none_match if isinstance(if_none_match, str) else None
     if _etag_matches(inm, etag):
-        return Response(status_code=304, headers={"ETag": etag})
+        return Response(status_code=304, headers=resp_headers)
     return Response(
         content=body_bytes,
         status_code=200,
         media_type="application/json",
-        headers={"ETag": etag},
+        headers=resp_headers,
     )
 
 
@@ -1894,3 +2024,15 @@ def spec_detail(source_id: str, path: str = Query(...)):
     if detail is None:
         raise HTTPException(status_code=404, detail="Spec not found")
     return detail
+
+
+def create_router(*, prewarm: bool = True) -> APIRouter:
+    r = APIRouter(on_startup=[_maybe_warm_sources_on_mount])
+    r.include_router(router)
+    if prewarm:
+        _maybe_warm_sources_on_mount()
+    return r
+
+
+if "pytest" not in sys.modules and "PYTEST_CURRENT_TEST" not in os.environ:
+    _maybe_warm_sources_on_mount()

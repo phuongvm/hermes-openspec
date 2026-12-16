@@ -9,6 +9,7 @@ import ctypes
 import ctypes.wintypes
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -437,3 +438,189 @@ def test_swr_soft_deadline_returns_stale_under_200ms_on_slow_refresh_and_sync_on
     assert r_fresh.status_code == 200
     changes_fresh = {c["name"]: c for c in r_fresh.json()["sources"][0]["openspec"]["changes"]}
     assert changes_fresh["active-one"]["title"] == "Active One Slow Background"
+
+
+def test_never_wipe_snapshot_past_max_stale_serves_stale_fast_while_revalidating(
+    openspec_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = openspec_env["client"]
+    home: Path = openspec_env["home"]
+    repo: Path = openspec_env["repo"]
+    proposal = repo / "openspec" / "changes" / "active-one" / "proposal.md"
+
+    # 1. Prime cache snapshot
+    r0 = client.get("/sources")
+    assert r0.status_code == 200
+    assert r0.json().get("stale") is None
+
+    # 2. Age entry well past _SOURCES_MAX_STALE_S (120s) and mutate proposal on disk
+    time.sleep(0.01)
+    _write(proposal, "# Active One Post Max Stale\n")
+    entry = plugin_api._get_sources_cache_entry(str(home))
+    with entry.lock:
+        entry.ts -= (plugin_api._SOURCES_MAX_STALE_S + 60.0)
+        snap_before = entry.snapshot
+        assert snap_before is not None
+
+    orig_source_payload = plugin_api._source_payload
+    refresh_release = threading.Event()
+    refresh_started = threading.Event()
+
+    def _slow_source_payload(*args, **kwargs):
+        refresh_started.set()
+        refresh_release.wait(timeout=3.0)
+        return orig_source_payload(*args, **kwargs)
+
+    monkeypatch.setattr(plugin_api, "_source_payload", _slow_source_payload)
+
+    # First poll triggers background refresh (soft_deadline=0.05s) and serves stale snapshot
+    t0 = time.perf_counter()
+    r_stale_1 = client.get("/sources")
+    elapsed_1_ms = (time.perf_counter() - t0) * 1000.0
+    assert refresh_started.is_set()
+    assert r_stale_1.status_code == 200
+    assert elapsed_1_ms < 200.0, f"Expected soft-deadline stale fallback <200ms, got {elapsed_1_ms:.2f}ms"
+    body_stale_1 = r_stale_1.json()
+    assert body_stale_1.get("stale") is True
+    assert "stale" in r_stale_1.headers.get("x-cache", "").lower()
+    changes_stale_1 = {c["name"]: c for c in body_stale_1["sources"][0]["openspec"]["changes"]}
+    assert changes_stale_1["active-one"]["title"] == "Active One"
+
+    # Snapshot must NEVER have been wiped to None nor mutated in-place with "stale"
+    with entry.lock:
+        assert entry.snapshot is snap_before
+        assert "stale" not in entry.snapshot.payload
+
+    # Follow-up poll (including ?cwd= projection) while background refresh is still running returns immediately (<50ms)
+    nested_cwd = str(repo / "subdir" / "nested")
+    t1 = time.perf_counter()
+    r_stale_2 = client.get("/sources", params={"cwd": nested_cwd})
+    elapsed_2_ms = (time.perf_counter() - t1) * 1000.0
+    assert r_stale_2.status_code == 200
+    assert elapsed_2_ms < 50.0, f"Expected immediate in-flight stale response <50ms, got {elapsed_2_ms:.2f}ms"
+    body_stale_2 = r_stale_2.json()
+    assert body_stale_2.get("stale") is True
+    assert body_stale_2["sessionSource"]["id"] == openspec_env["source"]["id"]
+    assert "stale" in r_stale_2.headers.get("x-cache", "").lower()
+
+    # 3. Release background refresh and verify fresh payload replaces stale cleanly
+    refresh_release.set()
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        with entry.lock:
+            if entry.in_flight is None:
+                break
+        time.sleep(0.01)
+
+    r_fresh = client.get("/sources")
+    assert r_fresh.status_code == 200
+    body_fresh = r_fresh.json()
+    assert "stale" not in body_fresh
+    assert r_fresh.headers.get("x-cache") in ("hit", "fresh")
+    changes_fresh = {c["name"]: c for c in body_fresh["sources"][0]["openspec"]["changes"]}
+    assert changes_fresh["active-one"]["title"] == "Active One Post Max Stale"
+
+
+def test_cold_boot_exceeding_soft_budget_returns_non_cached_warming_stub_under_250ms(
+    openspec_env, monkeypatch: pytest.MonkeyPatch
+):
+    assert plugin_api._SOURCES_COLD_SOFT_BUDGET_S == 0.15
+    client: TestClient = openspec_env["client"]
+    home: Path = openspec_env["home"]
+
+    # Ensure true cold state (entry.snapshot is None)
+    plugin_api.shutdown_sources_cache(wait=True, timeout_s=2.0)
+    plugin_api.invalidate_sources_cache(home)
+    entry = plugin_api._get_sources_cache_entry(str(home))
+    with entry.lock:
+        assert entry.snapshot is None
+
+    orig_source_payload = plugin_api._source_payload
+    cold_started = threading.Event()
+    cold_release = threading.Event()
+
+    def _slow_cold_payload(*args, **kwargs):
+        cold_started.set()
+        cold_release.wait(timeout=3.0)
+        return orig_source_payload(*args, **kwargs)
+
+    monkeypatch.setattr(plugin_api, "_source_payload", _slow_cold_payload)
+
+    t0 = time.perf_counter()
+    r_warm_stub = client.get("/sources")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert cold_started.is_set()
+    assert r_warm_stub.status_code == 200
+    assert elapsed_ms < 250.0, f"Cold soft budget breached 250ms: {elapsed_ms:.2f}ms"
+    assert r_warm_stub.json() == {"sources": [], "warming": True}
+    assert "no-store" in r_warm_stub.headers.get("cache-control", "").lower()
+    assert r_warm_stub.headers.get("x-cache") == "warming"
+    assert "etag" not in r_warm_stub.headers
+
+    # Empty warming stub must NOT be cached in entry.snapshot while worker runs
+    with entry.lock:
+        assert entry.snapshot is None
+        assert entry.value is None
+        assert entry.in_flight is not None
+
+    # Release cold worker; next GET /sources serves real populated snapshot
+    cold_release.set()
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        with entry.lock:
+            if entry.in_flight is None:
+                break
+        time.sleep(0.01)
+
+    r_populated = client.get("/sources")
+    assert r_populated.status_code == 200
+    pop_json = r_populated.json()
+    assert "warming" not in pop_json
+    assert len(pop_json["sources"]) == 1
+    assert r_populated.headers.get("etag")
+
+
+def test_router_mount_starts_background_warmup_on_cold_boot(openspec_env):
+    home: Path = openspec_env["home"]
+
+    # 1. ASGI router startup mount warms cache in background with zero HTTP requests
+    plugin_api.shutdown_sources_cache(wait=True, timeout_s=2.0)
+    plugin_api.invalidate_sources_cache(home)
+    entry = plugin_api._get_sources_cache_entry(str(home))
+    with entry.lock:
+        assert entry.snapshot is None
+        assert entry.in_flight is None
+
+    fresh_app = FastAPI()
+    fresh_app.include_router(plugin_api.router)
+    with TestClient(fresh_app):
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            with entry.lock:
+                if entry.snapshot is not None:
+                    break
+            time.sleep(0.01)
+
+    with entry.lock:
+        assert entry.snapshot is not None
+        assert len(entry.snapshot.payload["sources"]) == 1
+
+    # 2. Direct create_router() / module-mount prewarm also populates cold cache without HTTP traffic
+    plugin_api.shutdown_sources_cache(wait=True, timeout_s=2.0)
+    plugin_api.invalidate_sources_cache(home)
+    entry2 = plugin_api._get_sources_cache_entry(str(home))
+    with entry2.lock:
+        assert entry2.snapshot is None
+
+    plugin_api.create_router(prewarm=True)
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        with entry2.lock:
+            if entry2.snapshot is not None:
+                break
+        time.sleep(0.01)
+
+    with entry2.lock:
+        assert entry2.snapshot is not None
+        assert len(entry2.snapshot.payload["sources"]) == 1
