@@ -32,15 +32,31 @@ class _IO_COUNTERS(ctypes.Structure):
     ]
 
 
+_WIN_KERNEL32 = None
+
+
+def _get_win_kernel32():
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.argtypes = []
+        k32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+        k32.GetProcessIoCounters.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(_IO_COUNTERS)]
+        k32.GetProcessIoCounters.restype = ctypes.wintypes.BOOL
+        _WIN_KERNEL32 = k32
+    return _WIN_KERNEL32
+
+
 def _read_io_counters() -> tuple[int, int]:
-    """Return (read_ops, read_bytes) for current process on Windows, else (0, 0)."""
+    """Return typed Win64-safe (read_ops, read_bytes) for current process on Windows, else (0, 0)."""
     if os.name != "nt":
         return (0, 0)
+    k32 = _get_win_kernel32()
     counters = _IO_COUNTERS()
-    handle = ctypes.windll.kernel32.GetCurrentProcess()
-    ok = ctypes.windll.kernel32.GetProcessIoCounters(handle, ctypes.byref(counters))
+    handle = k32.GetCurrentProcess()
+    ok = k32.GetProcessIoCounters(handle, ctypes.byref(counters))
     if not ok:
-        return (0, 0)
+        raise OSError(ctypes.get_last_error(), "GetProcessIoCounters failed")
     return (int(counters.ReadOperationCount), int(counters.ReadTransferCount))
 
 
@@ -624,3 +640,119 @@ def test_router_mount_starts_background_warmup_on_cold_boot(openspec_env):
     with entry2.lock:
         assert entry2.snapshot is not None
         assert len(entry2.snapshot.payload["sources"]) == 1
+
+
+def test_typed_win64_io_counters_report_nonzero_process_reads(tmp_path: Path):
+    if os.name != "nt":
+        pytest.skip("Windows GetProcessIoCounters check")
+    sample = tmp_path / "io_probe.bin"
+    sample.write_bytes(b"x" * 65536)
+    _ = sample.read_bytes()
+    ops, rb = _read_io_counters()
+    assert ops > 0 and rb > 0, f"Expected non-zero Win64 GetProcessIoCounters, got {(ops, rb)}"
+
+
+def test_warm_polls_skip_sources_tree_signature_within_interval_and_invalidate_immediately(
+    openspec_env, monkeypatch: pytest.MonkeyPatch
+):
+    assert plugin_api._SOURCES_SIG_CHECK_INTERVAL_S == 5.0
+    client: TestClient = openspec_env["client"]
+    home: Path = openspec_env["home"]
+    repo: Path = openspec_env["repo"]
+    nested_cwd = str(repo / "subdir" / "nested")
+
+    # Prime both /sources and /sources?cwd= projection
+    r0 = client.get("/sources")
+    assert r0.status_code == 200
+    etag0 = r0.headers["etag"]
+    r_cwd0 = client.get("/sources", params={"cwd": nested_cwd})
+    assert r_cwd0.status_code == 200
+    cwd_etag0 = r_cwd0.headers["etag"]
+
+    sig_calls: list[int] = []
+    tp_calls: list[int] = []
+    orig_tree_sig = plugin_api._sources_tree_signature
+    orig_tp = plugin_api.run_in_threadpool
+
+    async def _spy_tp(func, *args, **kwargs):
+        tp_calls.append(1)
+        return await orig_tp(func, *args, **kwargs)
+
+    monkeypatch.setattr(plugin_api, "_sources_tree_signature", lambda *a, **kw: sig_calls.append(1) or orig_tree_sig(*a, **kw))
+    monkeypatch.setattr(plugin_api, "run_in_threadpool", _spy_tp)
+
+    # Warm polls within _SOURCES_SIG_CHECK_INTERVAL_S: 0 tree-sig walks AND 0 threadpool hops
+    assert client.get("/sources").status_code == 200
+    assert client.get("/sources", headers={"If-None-Match": etag0}).status_code == 304
+    assert client.get("/sources", params={"cwd": nested_cwd}).status_code == 200
+    assert client.get("/sources", params={"cwd": nested_cwd}, headers={"If-None-Match": cwd_etag0}).status_code == 304
+    assert sig_calls == []
+    assert tp_calls == []
+
+    # Elapsed >= _SOURCES_SIG_CHECK_INTERVAL_S re-runs _sources_tree_signature once and refreshes timestamp
+    entry = plugin_api._get_sources_cache_entry(str(home))
+    with entry.lock:
+        entry.last_sig_check_mono -= (plugin_api._SOURCES_SIG_CHECK_INTERVAL_S + 0.5)
+    assert client.get("/sources").status_code == 200
+    assert len(sig_calls) == 1
+
+    # Immediate mutation invalidation (0s lag inside 5s interval)
+    extra_repo = repo.parent / "extra_openspec_repo"
+    _write(extra_repo / "openspec" / "changes" / "c1" / "proposal.md", "# Extra\n")
+    r_add = client.post("/sources", json={"path": str(extra_repo), "name": "extra"})
+    assert r_add.status_code == 200
+    r_after_mut = client.get("/sources")
+    assert r_after_mut.status_code == 200
+    assert len(r_after_mut.json()["sources"]) == 2
+
+
+def test_stalled_cold_scan_returns_warming_200_when_soft_budget_set_and_504_without_soft_budget(
+    openspec_env,
+):
+    import concurrent.futures
+    from fastapi import HTTPException
+
+    client: TestClient = openspec_env["client"]
+    home: Path = openspec_env["home"]
+
+    plugin_api.shutdown_sources_cache(wait=True, timeout_s=2.0)
+    plugin_api.invalidate_sources_cache(home)
+    entry = plugin_api._get_sources_cache_entry(str(home))
+
+    running_fut1: concurrent.futures.Future = concurrent.futures.Future()
+    assert running_fut1.set_running_or_notify_cancel()
+    running_fut2: concurrent.futures.Future = concurrent.futures.Future()
+    assert running_fut2.set_running_or_notify_cancel()
+
+    try:
+        # Simulate a cold scan wedged past _SOURCES_COLD_TIMEOUT_S
+        with entry.lock:
+            entry.state = "COMPUTING_COLD"
+            entry.value = None
+            entry.snapshot = None
+            entry.in_flight = running_fut1
+            entry.cold_started_mono = time.monotonic() - (plugin_api._SOURCES_COLD_TIMEOUT_S + 1.0)
+            gen_before = entry.gen
+
+        # 1. HTTP GET /sources (cold_soft_budget_s=0.15) MUST return 200 warming instead of 504!
+        resp = client.get("/sources")
+        assert resp.status_code == 200
+        assert resp.json() == {"sources": [], "warming": True}
+        assert resp.headers.get("x-cache") == "warming"
+        assert "no-store" in resp.headers.get("cache-control", "").lower()
+        with entry.lock:
+            assert entry.gen == gen_before + 1
+            assert entry.state == "EMPTY"
+            assert entry.cancel_event.is_set()
+
+        # 2. Callers with cold_soft_budget_s=None still raise 504 on stalled cold timeout
+        with entry.lock:
+            entry.state = "COMPUTING_COLD"
+            entry.in_flight = running_fut2
+            entry.cold_started_mono = time.monotonic() - (plugin_api._SOURCES_COLD_TIMEOUT_S + 1.0)
+        with pytest.raises(HTTPException) as exc_info:
+            plugin_api._resolve_cached_sources_snapshot(home, cold_soft_budget_s=None)
+        assert exc_info.value.status_code == 504
+    finally:
+        running_fut1.set_result(None)
+        running_fut2.set_result(None)
