@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -27,7 +28,23 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from hermes_constants import get_hermes_home
+try:
+    from hermes_constants import get_hermes_home as _hermes_constants_get_home
+except ImportError:
+    _hermes_constants_get_home = None
+
+
+def _get_hermes_home() -> Path:
+    """Resolve HERMES_HOME via hermes_constants when available, else stdlib env/home fallback."""
+    if _hermes_constants_get_home is not None:
+        return Path(_hermes_constants_get_home()).expanduser()
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path.home() / ".hermes"
+
+
+get_hermes_home = _get_hermes_home
 
 _TOKEN_PREFIX = "os_"
 _TOKEN_NBYTES = 3  # 6 hex chars

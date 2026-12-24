@@ -148,8 +148,10 @@ OPENSPEC_STATUS = {
 OPENSPEC_INSTRUCTIONS = {
     "name": "openspec_instructions",
     "description": (
-        "Return enriched OpenSpec instructions for creating an artifact or "
-        "applying tasks. Use before implementing a spec-driven change."
+        "Return enriched OpenSpec instructions for creating a change or artifact "
+        "(create, proposal, design, tasks, specs), applying tasks (apply), or "
+        "archiving a change (archive). Use before creating, implementing, or "
+        "archiving a spec-driven change."
     ),
     "parameters": {
         "type": "object",
@@ -157,9 +159,19 @@ OPENSPEC_INSTRUCTIONS = {
             "workdir": WORKDIR_PROP,
             "artifact": {
                 "type": "string",
-                "description": "Artifact/instruction name, e.g. proposal, design, tasks, specs, apply. 'spec' is accepted as an alias for 'specs'.",
+                "description": (
+                    "Artifact or operation instruction name: create, proposal, "
+                    "design, tasks, specs, apply, or archive. 'spec' is accepted "
+                    "as an alias for 'specs'."
+                ),
             },
-            "change": {"type": "string", "description": "Optional change id/name."},
+            "change": {
+                "type": "string",
+                "description": (
+                    "Optional change id/name (omit for artifact='create'; pass "
+                    "for change-scoped artifacts and artifact='archive')."
+                ),
+            },
             "schema": {"type": "string", "description": "Optional schema override."},
         },
     },

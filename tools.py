@@ -1144,10 +1144,16 @@ def openspec_task_set_status(args: dict, **kwargs) -> str:
     })
 
 
-_REQ_HEADER_RE = re.compile(r"^###\s+Requirement:\s*(.+?)\s*$")
+_REQ_HEADER_RE = re.compile(r"^###\s+Requirement:\s*(.+?)(?:[ \t]+#+)?\s*$")
+_REMOVED_BULLET_RE = re.compile(r"^\s*[-*+]\s*`?###\s*Requirement:\s*(.+?)`?\s*$")
+_RENAMED_FROM_RE = re.compile(r"^\s*[-*+]?\s*FROM:\s*`?###\s*Requirement:\s*(.+?)`?\s*$")
+_RENAMED_TO_RE = re.compile(r"^\s*[-*+]?\s*TO:\s*`?###\s*Requirement:\s*(.+?)`?\s*$")
+_CODE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _SCENARIO_HEADER_RE = re.compile(r"^####\s+Scenario:\s*(.+?)\s*$")
 _SCENARIO_TAG_RE = re.compile(r"\((?:MODIFIED|ADDED|REMOVED|RENAMED)\)", re.IGNORECASE)
 _DELTA_SECTION_RE = re.compile(r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements\b", re.IGNORECASE)
+_RETIRE_CAP_KEY_RE = re.compile(r"^(['\"]?)retire_capabilities\1[ \t]*:(.*)$")
+_YAML_TOP_KEY_RE = re.compile(r"^(['\"]?)[A-Za-z0-9_.-]+\1[ \t]*:(.*)$")
 _X_EXPLORATION_RE = re.compile(r"^\s*x-exploration\s*:\s*(.+?)\s*$", re.MULTILINE)
 _X_CREATED_AT_RE = re.compile(r"^\s*x-createdAt\s*:\s*[\"']?(\d{4}-\d{2}-\d{2})", re.MULTILINE)
 _RAW_ARCHIVE_BLOCK_MESSAGE = (
@@ -1155,33 +1161,187 @@ _RAW_ARCHIVE_BLOCK_MESSAGE = (
 )
 
 
+def _clean_req_name(raw_name: str) -> str:
+    name = raw_name.strip()
+    if name.endswith("`"):
+        name = name[:-1].strip()
+    name = re.sub(r"[ \t]+#+[ \t]*$", "", name).strip()
+    return name
+
+
+def _strip_yaml_inline_comment_and_check_balance(raw_val: str) -> tuple[str, bool]:
+    in_single = False
+    in_double = False
+    escaped = False
+    brackets: list[str] = []
+    cut_idx = len(raw_val)
+    for idx, ch in enumerate(raw_val):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch in "[{":
+            brackets.append("]" if ch == "[" else "}")
+        elif ch in "]}":
+            if not brackets or brackets[-1] != ch:
+                return "", False
+            brackets.pop()
+        elif ch == "#" and (idx == 0 or raw_val[idx - 1] in (" ", "\t")):
+            cut_idx = idx
+            break
+    if in_single or in_double or brackets:
+        return "", False
+    return raw_val[:cut_idx].strip(), True
+
+
+def _read_retire_capabilities_marker(change_dir: Path) -> tuple[bool, str | None]:
+    """Read strict YAML 1.2 boolean `retire_capabilities: true` from `.openspec.yaml`.
+
+    Works identically in bare Python (no PyYAML) and full venv environments.
+    Rejects truthy strings (`"true"`, `"false"`), YAML 1.1 words (`yes`, `on`),
+    integers (`1`), and malformed YAML documents.
+    """
+    meta_path = change_dir / ".openspec.yaml"
+    if not meta_path.exists():
+        return False, None
+    if not meta_path.is_file():
+        return False, ".openspec.yaml is not a regular file"
+    try:
+        raw = meta_path.read_text(encoding="utf-8").lstrip("\ufeff")
+    except OSError as exc:
+        return False, f"cannot read .openspec.yaml: {exc}"
+
+    try:
+        import yaml  # type: ignore
+
+        loaded = yaml.safe_load(raw)
+        if loaded is not None and not isinstance(loaded, dict):
+            return False, ".openspec.yaml root must be a YAML mapping"
+    except ImportError:
+        pass
+    except Exception:
+        return False, ".openspec.yaml is not valid YAML"
+
+    marker_found = False
+    marker_val = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped == "---":
+            continue
+        if line[0] in (" ", "\t", "-"):
+            _, ok = _strip_yaml_inline_comment_and_check_balance(stripped)
+            if not ok:
+                return False, ".openspec.yaml contains unbalanced quotes or brackets"
+            continue
+        key_m = _YAML_TOP_KEY_RE.match(line)
+        if not key_m:
+            return False, ".openspec.yaml is not valid YAML"
+        val, ok = _strip_yaml_inline_comment_and_check_balance(key_m.group(2))
+        if not ok:
+            return False, ".openspec.yaml contains unbalanced quotes or brackets"
+        rc_m = _RETIRE_CAP_KEY_RE.match(line)
+        if rc_m:
+            marker_found = True
+            marker_val = val
+
+    if not marker_found:
+        return False, None
+    if marker_val == "true":
+        return True, None
+    if marker_val == "false":
+        return False, None
+    return (
+        False,
+        f"retire_capabilities must be strict YAML boolean true, got {marker_val!r}",
+    )
+
+
+def _validate_canonical_spec_path(specs_root: Path, rel: str) -> tuple[Path | None, str | None]:
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return None, f"invalid relative spec path: {rel}"
+    if specs_root.exists() and specs_root.is_symlink():
+        return None, f"refusing symlinked specs root: {specs_root}"
+    cur = specs_root
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"refusing symlinked canonical spec target: {cur}"
+    try:
+        cur.resolve(strict=False).relative_to(specs_root.resolve(strict=False))
+    except ValueError:
+        return None, f"canonical spec path escapes openspec/specs: {cur}"
+    return cur, None
+
+
+def _prune_empty_spec_parents(specs_root: Path, start_dir: Path) -> None:
+    resolved_root = specs_root.resolve(strict=False)
+    cur = start_dir
+    while cur != specs_root and cur.resolve(strict=False) != resolved_root:
+        try:
+            cur.resolve(strict=False).relative_to(resolved_root)
+        except ValueError:
+            break
+        if not cur.exists() or cur.is_symlink() or not cur.is_dir():
+            break
+        try:
+            if any(cur.iterdir()):
+                break
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
 def _extract_required_delta_headers(text: str) -> list[str]:
+    parsed = _parse_requirement_blocks(text, is_delta=True)
     headers: list[str] = []
-    section = "ADDED"
-    for line in text.splitlines():
-        sec_match = _DELTA_SECTION_RE.match(line.strip())
-        if sec_match:
-            section = sec_match.group(1).upper()
-            continue
-        if section in ("REMOVED", "RENAMED"):
-            continue
-        req_match = _REQ_HEADER_RE.match(line.strip())
-        if req_match:
-            title = req_match.group(1).strip()
-            if title and title not in headers:
-                headers.append(title)
+    removed_names = {b["name"] for b in parsed["blocks"] if b["section"] == "REMOVED"}
+    for r in parsed["renamed"]:
+        to_name = r["to"]
+        if to_name and to_name not in removed_names and to_name not in headers:
+            headers.append(to_name)
+    for b in parsed["blocks"]:
+        if b["section"] in ("ADDED", "MODIFIED"):
+            if b["name"] and b["name"] not in headers:
+                headers.append(b["name"])
     return headers
 
 
 def _parse_requirement_blocks(md_text: str, *, is_delta: bool = False) -> dict[str, Any]:
-    """Parse markdown into title, purpose, and sectioned requirement blocks."""
-    lines = md_text.splitlines()
+    """Parse markdown into title, purpose, sectioned requirement blocks, and RENAMED pairs."""
+    lines = md_text.lstrip("\ufeff").splitlines()
     title = ""
+    has_purpose_header = False
+    purpose_count = 0
+    requirements_count = 0
     purpose_lines: list[str] = []
     mode = "header"
     current_section = "ADDED" if is_delta else "CANONICAL"
     blocks: list[dict[str, Any]] = []
     current_block: dict[str, Any] | None = None
+    renamed_pairs: list[dict[str, str]] = []
+    unpaired_renames: list[dict[str, Any]] = []
+    pending_rename: dict[str, Any] | None = None
+    extra_sections: list[str] = []
+    unaccounted_lines: list[tuple[int, str]] = []
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
 
     def _flush():
         nonlocal current_block
@@ -1193,39 +1353,139 @@ def _parse_requirement_blocks(md_text: str, *, is_delta: bool = False) -> dict[s
             blocks.append(current_block)
             current_block = None
 
-    for line in lines:
+    def _flush_pending_rename():
+        nonlocal pending_rename
+        if pending_rename is not None:
+            unpaired_renames.append(pending_rename)
+            pending_rename = None
+
+    for line_no, line in enumerate(lines, start=1):
         stripped = line.strip()
-        if stripped.startswith("# ") and not stripped.startswith("## "):
-            if not title:
-                title = stripped[2:].strip()
+        fence_m = _CODE_FENCE_RE.match(line)
+        if fence_m:
+            marker = fence_m.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and stripped == marker:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            if mode == "purpose":
+                purpose_lines.append(line)
+            elif current_block is not None:
+                current_block["lines"].append(line)
+            elif not is_delta:
+                unaccounted_lines.append((line_no, stripped))
             continue
-        if stripped.lower().startswith("## purpose"):
+
+        if in_fence:
+            if mode == "purpose":
+                purpose_lines.append(line)
+            elif current_block is not None:
+                current_block["lines"].append(line)
+            elif not is_delta and stripped:
+                unaccounted_lines.append((line_no, stripped))
+            continue
+
+        if stripped.startswith("# ") and not stripped.startswith("## "):
+            if not title and mode == "header":
+                title = stripped[2:].strip()
+            elif not is_delta:
+                unaccounted_lines.append((line_no, stripped))
+            continue
+
+        if re.match(r"^##\s+purpose(?:[ \t]+#+)?\s*$", stripped, re.IGNORECASE):
             _flush()
+            _flush_pending_rename()
+            has_purpose_header = True
+            purpose_count += 1
+            if not is_delta and purpose_count > 1:
+                extra_sections.append("Purpose (duplicate)")
             mode = "purpose"
             continue
+
         sec_m = _DELTA_SECTION_RE.match(stripped)
-        if sec_m:
+        if sec_m and is_delta:
             _flush()
+            _flush_pending_rename()
             current_section = sec_m.group(1).upper()
             mode = "reqs"
             continue
-        if stripped.lower().startswith("## requirements"):
+
+        if re.match(r"^##\s+requirements(?:[ \t]+#+)?\s*$", stripped, re.IGNORECASE) and not is_delta:
             _flush()
+            requirements_count += 1
+            if requirements_count > 1:
+                extra_sections.append("Requirements (duplicate)")
             current_section = "CANONICAL"
             mode = "reqs"
             continue
-        req_m = _REQ_HEADER_RE.match(stripped)
-        if req_m:
+
+        if stripped.startswith("## ") and not stripped.startswith("### "):
             _flush()
+            _flush_pending_rename()
+            sec_title = re.sub(r"[ \t]+#+[ \t]*$", "", stripped[3:].strip())
+            if not is_delta:
+                extra_sections.append(sec_title)
+            mode = "extra"
+            continue
+
+        if is_delta and mode == "reqs" and current_section == "RENAMED":
+            from_m = _RENAMED_FROM_RE.match(line)
+            to_m = _RENAMED_TO_RE.match(line)
+            if from_m:
+                if pending_rename is not None:
+                    unpaired_renames.append(pending_rename)
+                pending_rename = {
+                    "side": "FROM",
+                    "name": _clean_req_name(from_m.group(1)),
+                    "line": line_no,
+                }
+                continue
+            if to_m:
+                to_name = _clean_req_name(to_m.group(1))
+                if pending_rename is None:
+                    unpaired_renames.append({"side": "TO", "name": to_name, "line": line_no})
+                else:
+                    renamed_pairs.append({"from": pending_rename["name"], "to": to_name})
+                    pending_rename = None
+                continue
+            if stripped and not stripped.startswith("<!--"):
+                unpaired_renames.append({"side": "INVALID", "name": stripped, "line": line_no})
+            continue
+
+        if is_delta and mode == "reqs" and current_section == "REMOVED":
+            rem_m = _REQ_HEADER_RE.match(stripped) or _REMOVED_BULLET_RE.match(line)
+            if rem_m:
+                _flush()
+                rname = _clean_req_name(rem_m.group(1))
+                current_block = {
+                    "name": rname,
+                    "section": "REMOVED",
+                    "lines": [f"### Requirement: {rname}"],
+                    "scenarios": [],
+                    "has_scenario_tags": False,
+                }
+                continue
+
+        req_m = _REQ_HEADER_RE.match(stripped)
+        if req_m and (is_delta or mode != "extra"):
+            _flush()
+            if not is_delta and requirements_count == 0:
+                unaccounted_lines.append((line_no, "requirement before ## Requirements header"))
             mode = "reqs"
+            rname = _clean_req_name(req_m.group(1))
             current_block = {
-                "name": req_m.group(1).strip(),
+                "name": rname,
                 "section": current_section,
-                "lines": [f"### Requirement: {req_m.group(1).strip()}"],
+                "lines": [f"### Requirement: {rname}"],
                 "scenarios": [],
                 "has_scenario_tags": False,
             }
             continue
+
         if mode == "purpose":
             purpose_lines.append(line)
         elif current_block is not None:
@@ -1236,8 +1496,11 @@ def _parse_requirement_blocks(md_text: str, *, is_delta: bool = False) -> dict[s
                 if _SCENARIO_TAG_RE.search(scn_name):
                     current_block["has_scenario_tags"] = True
             current_block["lines"].append(line)
+        elif not is_delta and stripped and stripped != "---":
+            unaccounted_lines.append((line_no, stripped))
 
     _flush()
+    _flush_pending_rename()
     while purpose_lines and not purpose_lines[0].strip():
         purpose_lines.pop(0)
     while purpose_lines and not purpose_lines[-1].strip():
@@ -1245,7 +1508,12 @@ def _parse_requirement_blocks(md_text: str, *, is_delta: bool = False) -> dict[s
     return {
         "title": title,
         "purpose": "\n".join(purpose_lines),
+        "has_purpose_header": has_purpose_header,
         "blocks": blocks,
+        "renamed": renamed_pairs,
+        "unpaired_renames": unpaired_renames,
+        "extra_sections": extra_sections,
+        "unaccounted_lines": unaccounted_lines,
     }
 
 
@@ -1271,84 +1539,241 @@ def openspec_sync_specs(args: dict, **kwargs) -> str:
             "workdir": str(root),
         })
 
+    specs_root = root / "openspec" / "specs"
+    retire_declared, retire_invalid_reason = _read_retire_capabilities_marker(change_dir)
     delta_files = [p for p in sorted(specs_dir.rglob("*.md")) if p.is_file()]
-    merge_plan: list[tuple[str, Path, str, dict[str, int]]] = []
+    # Each entry: (action, rel, canonical_file, rendered, counts) where action in {"write", "retire", "noop_retired"}
+    merge_plan: list[tuple[str, str, Path, str, dict[str, int]]] = []
 
     for delta_file in delta_files:
         delta_text = delta_file.read_text(encoding="utf-8", errors="replace")
         if "#### Scenario: Placeholder refinement" in delta_text:
             continue
         rel = delta_file.relative_to(specs_dir).as_posix()
-        canonical_file = root / "openspec" / "specs" / rel
+        canonical_file, sym_err = _validate_canonical_spec_path(specs_root, rel)
+        if sym_err or canonical_file is None:
+            return _error(sym_err or f"invalid canonical spec path: {rel}", change=change, spec=rel)
+
         delta_parsed = _parse_requirement_blocks(delta_text, is_delta=True)
-        if not delta_parsed["blocks"]:
+        if delta_parsed["unpaired_renames"]:
+            bad = delta_parsed["unpaired_renames"][0]
+            return _error(
+                f"{rel}: malformed RENAMED Requirements entry on line {bad['line']} ({bad['side']}: {bad['name']!r}). "
+                "Write each rename as a FROM: line followed immediately by its TO: line.",
+                change=change,
+                spec=rel,
+            )
+
+        renamed_ops: list[dict[str, str]] = delta_parsed["renamed"]
+        removed_blocks = [b for b in delta_parsed["blocks"] if b["section"] == "REMOVED"]
+        modified_blocks = [b for b in delta_parsed["blocks"] if b["section"] == "MODIFIED"]
+        added_blocks = [b for b in delta_parsed["blocks"] if b["section"] == "ADDED"]
+
+        if not (renamed_ops or removed_blocks or modified_blocks or added_blocks):
             continue
 
-        if canonical_file.is_file():
+        # Pre-validate intra-delta duplicates and cross-section conflicts
+        seen_from: set[str] = set()
+        seen_to: set[str] = set()
+        for r in renamed_ops:
+            if r["from"] in seen_from:
+                return _error(f"{rel}: duplicate FROM in RENAMED for '### Requirement: {r['from']}'", change=change, spec=rel)
+            if r["to"] in seen_to:
+                return _error(f"{rel}: duplicate TO in RENAMED for '### Requirement: {r['to']}'", change=change, spec=rel)
+            seen_from.add(r["from"])
+            seen_to.add(r["to"])
+
+        removed_names = {b["name"] for b in removed_blocks}
+        modified_names = {b["name"] for b in modified_blocks}
+        added_names = {b["name"] for b in added_blocks}
+
+        for r in renamed_ops:
+            if r["from"] in removed_names:
+                return _error(
+                    f"{rel}: requirement present in multiple sections (RENAMED and REMOVED) for '### Requirement: {r['from']}'",
+                    change=change,
+                    spec=rel,
+                )
+            if r["from"] in modified_names:
+                return _error(
+                    f"{rel}: when a rename exists, MODIFIED must reference the NEW header '### Requirement: {r['to']}'",
+                    change=change,
+                    spec=rel,
+                )
+            if r["to"] in added_names:
+                return _error(
+                    f"{rel}: RENAMED TO header collides with ADDED for '### Requirement: {r['to']}'",
+                    change=change,
+                    spec=rel,
+                )
+
+        canonical_exists = canonical_file.is_file()
+        counts = {"added": 0, "modified": 0, "removed": 0, "renamed": 0}
+
+        if not canonical_exists:
+            if modified_blocks or renamed_ops:
+                return _error(
+                    f"{rel}: target spec does not exist; only ADDED requirements are allowed for new specs. "
+                    "MODIFIED and RENAMED operations require an existing spec.",
+                    change=change,
+                    spec=rel,
+                )
+            if not added_blocks:
+                if removed_blocks and retire_declared:
+                    merge_plan.append(("noop_retired", rel, canonical_file, "", counts))
+                    continue
+                hint = f" ({retire_invalid_reason})" if retire_invalid_reason else ""
+                return _error(
+                    f"{rel}: target spec does not exist and delta contains no ADDED requirements. "
+                    f"Set 'retire_capabilities: true' in .openspec.yaml for already-retired capabilities{hint}.",
+                    change=change,
+                    spec=rel,
+                )
+            canon_parsed: dict[str, Any] = {
+                "title": "",
+                "purpose": "",
+                "has_purpose_header": False,
+                "blocks": [],
+                "extra_sections": [],
+                "unaccounted_lines": [],
+            }
+        else:
             canon_text = canonical_file.read_text(encoding="utf-8", errors="replace")
             canon_parsed = _parse_requirement_blocks(canon_text, is_delta=False)
-        else:
-            canon_parsed = {"title": "", "purpose": "", "blocks": []}
 
+        initial_block_count = len(canon_parsed["blocks"])
         canon_by_name: dict[str, dict[str, Any]] = {
-            b["name"]: b for b in canon_parsed["blocks"]
+            b["name"]: dict(b) for b in canon_parsed["blocks"]
         }
         ordered_names: list[str] = [b["name"] for b in canon_parsed["blocks"]]
 
-        # Pre-Merge Safety Gate: check MODIFIED scenario counts
-        for dblock in delta_parsed["blocks"]:
-            if dblock["section"] != "MODIFIED":
-                continue
-            existing = canon_by_name.get(dblock["name"])
+        # Deterministic 2.4.2 merge order: RENAMED -> REMOVED -> MODIFIED -> ADDED
+        # 1. RENAMED
+        for r in renamed_ops:
+            src_name, dst_name = r["from"], r["to"]
+            if src_name not in canon_by_name:
+                if dst_name in canon_by_name:
+                    # Idempotent early-sync re-run: source already renamed to target
+                    continue
+                return _error(
+                    f"{rel}: RENAMED failed for header '### Requirement: {src_name}' - source not found.",
+                    change=change,
+                    spec=rel,
+                )
+            if dst_name != src_name and dst_name in canon_by_name:
+                return _error(
+                    f"{rel}: RENAMED failed for header '### Requirement: {dst_name}' - target already exists.",
+                    change=change,
+                    spec=rel,
+                )
+            blk = dict(canon_by_name.pop(src_name))
+            new_lines = list(blk["lines"])
+            new_lines[0] = f"### Requirement: {dst_name}"
+            blk["name"] = dst_name
+            blk["lines"] = new_lines
+            canon_by_name[dst_name] = blk
+            order_idx = ordered_names.index(src_name)
+            ordered_names[order_idx] = dst_name
+            counts["renamed"] += 1
+
+        # 2. REMOVED
+        for dblock in removed_blocks:
+            rname = dblock["name"]
+            if rname in canon_by_name:
+                del canon_by_name[rname]
+                ordered_names = [n for n in ordered_names if n != rname]
+                counts["removed"] += 1
+
+        # 3. MODIFIED (with Pre-Merge Safety Gate evaluated against post-RENAMED canonical blocks)
+        for dblock in modified_blocks:
+            rname = dblock["name"]
+            existing = canon_by_name.get(rname)
             if existing is None:
-                continue
+                return _error(
+                    f"{rel}: MODIFIED failed for header '### Requirement: {rname}' - requirement not found in canonical spec.",
+                    change=change,
+                    spec=rel,
+                    requirement=rname,
+                )
             n_canon = len(existing["scenarios"])
             n_delta = len(dblock["scenarios"])
             if n_delta < n_canon and not dblock["has_scenario_tags"]:
                 return _error(
-                    f"⛔ UNSAFE MERGE BLOCKED: {rel} requirement '{dblock['name']}' has {n_canon} scenarios, "
+                    f"⛔ UNSAFE MERGE BLOCKED: {rel} requirement '{rname}' has {n_canon} scenarios, "
                     f"but delta has {n_delta} without tags. Fix: Add (MODIFIED) tag to scenario headers.",
                     change=change,
                     spec=rel,
-                    requirement=dblock["name"],
+                    requirement=rname,
                     canonical_scenarios=n_canon,
                     delta_scenarios=n_delta,
                 )
+            cleaned_lines = [
+                _SCENARIO_TAG_RE.sub("", ln).rstrip() if _SCENARIO_HEADER_RE.match(ln.strip()) else ln
+                for ln in dblock["lines"]
+            ]
+            canon_by_name[rname] = {
+                "name": rname,
+                "section": "CANONICAL",
+                "lines": cleaned_lines,
+                "scenarios": list(dblock["scenarios"]),
+                "has_scenario_tags": False,
+            }
+            counts["modified"] += 1
 
-        counts = {"added": 0, "modified": 0, "removed": 0}
-        for dblock in delta_parsed["blocks"]:
-            sec = dblock["section"]
+        # 4. ADDED
+        for dblock in added_blocks:
             rname = dblock["name"]
             cleaned_lines = [
                 _SCENARIO_TAG_RE.sub("", ln).rstrip() if _SCENARIO_HEADER_RE.match(ln.strip()) else ln
                 for ln in dblock["lines"]
             ]
-            if sec == "REMOVED":
-                if rname in canon_by_name:
-                    del canon_by_name[rname]
-                    ordered_names = [n for n in ordered_names if n != rname]
-                    counts["removed"] += 1
-            elif sec in ("ADDED", "MODIFIED"):
-                new_entry = {
-                    "name": rname,
-                    "section": "CANONICAL",
-                    "lines": cleaned_lines,
-                    "scenarios": list(dblock["scenarios"]),
-                    "has_scenario_tags": False,
-                }
-                if rname in canon_by_name:
-                    canon_by_name[rname] = new_entry
-                    if sec == "MODIFIED":
-                        counts["modified"] += 1
-                    else:
-                        counts["added"] += 1
-                else:
-                    canon_by_name[rname] = new_entry
-                    ordered_names.append(rname)
-                    if sec == "MODIFIED":
-                        counts["modified"] += 1
-                    else:
-                        counts["added"] += 1
+            new_entry = {
+                "name": rname,
+                "section": "CANONICAL",
+                "lines": cleaned_lines,
+                "scenarios": list(dblock["scenarios"]),
+                "has_scenario_tags": False,
+            }
+            if rname not in canon_by_name:
+                ordered_names.append(rname)
+            canon_by_name[rname] = new_entry
+            counts["added"] += 1
+
+        # 6-condition retirement guard whenever 0 requirements remain
+        if not ordered_names:
+            if not canonical_exists or initial_block_count == 0 or counts["removed"] == 0:
+                return _error(
+                    f"{rel}: refusing to write empty ## Requirements (pre-sync requirements={initial_block_count}, "
+                    f"removed={counts['removed']}). Main spec was already empty or nothing was removed.",
+                    change=change,
+                    spec=rel,
+                )
+            if not canon_parsed["has_purpose_header"] or not canon_parsed["purpose"].strip():
+                return _error(
+                    f"{rel}: refusing capability retirement because canonical spec is missing a well-formed '## Purpose' section.",
+                    change=change,
+                    spec=rel,
+                )
+            if canon_parsed["extra_sections"] or canon_parsed["unaccounted_lines"]:
+                details = canon_parsed["extra_sections"] or [
+                    f"line {ln}: {txt}" for ln, txt in canon_parsed["unaccounted_lines"][:3]
+                ]
+                return _error(
+                    f"{rel}: refusing capability retirement because canonical spec contains non-standard sections "
+                    f"or unaccounted content ({details}).",
+                    change=change,
+                    spec=rel,
+                )
+            if not retire_declared:
+                hint = f" ({retire_invalid_reason})" if retire_invalid_reason else ""
+                return _error(
+                    f"{rel}: removing the final requirement empties the spec. Add 'retire_capabilities: true' "
+                    f"(strict YAML boolean) to .openspec.yaml to retire this capability{hint}.",
+                    change=change,
+                    spec=rel,
+                )
+            merge_plan.append(("retire", rel, canonical_file, "", counts))
+            continue
 
         raw_title = canon_parsed["title"] or delta_parsed["title"] or Path(rel).parent.name.replace("-", " ").title()
         if raw_title.lower().startswith("spec delta:"):
@@ -1363,23 +1788,48 @@ def openspec_sync_specs(args: dict, **kwargs) -> str:
         if purpose_text:
             out_parts.extend(["## Purpose", "", purpose_text, ""])
         out_parts.extend(["## Requirements", ""])
-        for idx, rname in enumerate(ordered_names):
+        for rname in ordered_names:
             blk = canon_by_name[rname]
             out_parts.extend(blk["lines"])
             out_parts.append("")
         rendered = "\n".join(out_parts).rstrip() + "\n"
-        merge_plan.append((rel, canonical_file, rendered, counts))
+        merge_plan.append(("write", rel, canonical_file, rendered, counts))
 
     synced_specs: list[dict[str, Any]] = []
-    for rel, canonical_file, rendered, counts in merge_plan:
-        if not dry_run:
-            canonical_file.parent.mkdir(parents=True, exist_ok=True)
-            canonical_file.write_text(rendered, encoding="utf-8")
-        synced_specs.append({
-            "spec": rel,
-            "path": _relative(canonical_file, root),
-            "counts": counts,
-        })
+    for action, rel, canonical_file, rendered, counts in merge_plan:
+        if action == "retire":
+            if not dry_run:
+                _, recheck_err = _validate_canonical_spec_path(specs_root, rel)
+                if recheck_err:
+                    return _error(recheck_err, change=change, spec=rel)
+                if canonical_file.exists():
+                    canonical_file.unlink()
+                _prune_empty_spec_parents(specs_root, canonical_file.parent)
+            synced_specs.append({
+                "spec": rel,
+                "path": _relative(canonical_file, root),
+                "counts": counts,
+                "retired": True,
+            })
+        elif action == "noop_retired":
+            synced_specs.append({
+                "spec": rel,
+                "path": _relative(canonical_file, root),
+                "counts": counts,
+                "retired": True,
+            })
+        else:
+            if not dry_run:
+                canonical_file.parent.mkdir(parents=True, exist_ok=True)
+                canonical_file.write_text(rendered, encoding="utf-8")
+            synced_specs.append({
+                "spec": rel,
+                "path": _relative(canonical_file, root),
+                "counts": counts,
+            })
+
+    if not dry_run and synced_specs:
+        _invalidate_dashboard_sources_cache()
 
     return json.dumps({
         "ok": True,
@@ -1394,6 +1844,7 @@ def _check_delta_specs_synced(root: Path, change_dir: Path) -> list[dict[str, An
     specs_dir = change_dir / "specs"
     if not specs_dir.is_dir():
         return []
+    retire_declared, _ = _read_retire_capabilities_marker(change_dir)
     unsynced: list[dict[str, Any]] = []
     for delta_file in sorted(specs_dir.rglob("*.md")):
         if not delta_file.is_file():
@@ -1401,37 +1852,59 @@ def _check_delta_specs_synced(root: Path, change_dir: Path) -> list[dict[str, An
         delta_text = delta_file.read_text(encoding="utf-8", errors="replace")
         if "#### Scenario: Placeholder refinement" in delta_text:
             continue
-        required = _extract_required_delta_headers(delta_text)
-        removed: list[str] = []
-        sec = "ADDED"
-        for line in delta_text.splitlines():
-            sm = _DELTA_SECTION_RE.match(line.strip())
-            if sm:
-                sec = sm.group(1).upper()
-                continue
-            if sec == "REMOVED":
-                rm = _REQ_HEADER_RE.match(line.strip())
-                if rm and rm.group(1).strip() not in removed:
-                    removed.append(rm.group(1).strip())
-        if not required and not removed:
-            continue
         rel = delta_file.relative_to(specs_dir).as_posix()
+        delta_parsed = _parse_requirement_blocks(delta_text, is_delta=True)
+        if delta_parsed["unpaired_renames"]:
+            unsynced.append({"spec": rel, "missing_requirements": [], "error": "unpaired RENAMED entries"})
+            continue
+
+        added_names = [b["name"] for b in delta_parsed["blocks"] if b["section"] == "ADDED"]
+        modified_names = [b["name"] for b in delta_parsed["blocks"] if b["section"] == "MODIFIED"]
+        removed_names = [b["name"] for b in delta_parsed["blocks"] if b["section"] == "REMOVED"]
+        renamed_ops = delta_parsed["renamed"]
+
+        required = _extract_required_delta_headers(delta_text)
+        forbidden: list[str] = []
+        for name in removed_names:
+            if name not in forbidden:
+                forbidden.append(name)
+        for r in renamed_ops:
+            if r["from"] != r["to"] and r["from"] not in added_names and r["from"] not in forbidden:
+                forbidden.append(r["from"])
+
+        if not required and not forbidden:
+            continue
+
         canonical_file = root / "openspec" / "specs" / rel
         if not canonical_file.is_file():
-            if required:
-                unsynced.append({"spec": rel, "missing_requirements": required})
+            is_valid_retired = (
+                not required
+                and not modified_names
+                and not renamed_ops
+                and bool(removed_names)
+                and retire_declared
+            )
+            if is_valid_retired:
+                continue
+            entry_missing: dict[str, Any] = {"spec": rel, "missing_requirements": required}
+            if removed_names and not retire_declared:
+                entry_missing["unremoved_requirements"] = removed_names
+            unsynced.append(entry_missing)
             continue
-        canonical_titles = {
-            m.group(1).strip()
-            for line in canonical_file.read_text(encoding="utf-8", errors="replace").splitlines()
-            if (m := _REQ_HEADER_RE.match(line.strip()))
-        }
+
+        canon_parsed = _parse_requirement_blocks(
+            canonical_file.read_text(encoding="utf-8", errors="replace"),
+            is_delta=False,
+        )
+        canonical_titles = {b["name"] for b in canon_parsed["blocks"]}
         missing = [req for req in required if req not in canonical_titles]
-        still_present = [req for req in removed if req in canonical_titles]
-        if missing or still_present:
+        still_present = [req for req in forbidden if req in canonical_titles]
+        if missing or still_present or not canonical_titles:
             entry: dict[str, Any] = {"spec": rel, "missing_requirements": missing}
             if still_present:
                 entry["unremoved_requirements"] = still_present
+            if not canonical_titles and not missing:
+                entry["error"] = "canonical spec has zero requirements"
             unsynced.append(entry)
     return unsynced
 
