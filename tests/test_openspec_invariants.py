@@ -5,11 +5,15 @@ because OpenSpec CLI >= 1.15.0 fails `validate --strict` on unknown non-extensio
 OPENSPEC-INV-2: tests/conftest.py makes the plugin's own top-level modules win on import.
 """
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 import tools
 
@@ -119,3 +123,77 @@ def test_inv2_pytest_ignores_foreign_python_site_packages_on_pythonpath(tmp_path
         timeout=30,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_inv3_isolated_tools_loads_sibling_core_without_mutating_sys_path_zero(tmp_path):
+    """Isolated tools.py + _core/*.py (no HERMES_GOVERNANCE_CORE, no monorepo) loads _core cleanly."""
+    iso_dir = tmp_path / "isolated_openspec"
+    iso_core = iso_dir / "_core"
+    iso_core.mkdir(parents=True)
+    shutil.copy2(PLUGIN_ROOT / "tools.py", iso_dir / "tools.py")
+    for py_file in sorted((PLUGIN_ROOT / "_core").glob("*.py")):
+        shutil.copy2(py_file, iso_core / py_file.name)
+
+    env = os.environ.copy()
+    env.pop("HERMES_GOVERNANCE_CORE", None)
+
+    probe = (
+        "import importlib.util, json, sys, types; from pathlib import Path; "
+        f"iso = Path({str(iso_dir)!r}).resolve(); "
+        "before = sys.path[0]; "
+        "sys.modules['artifacts_index'] = types.ModuleType('artifacts_index'); "
+        "sys.modules['cli_resolver'] = types.ModuleType('cli_resolver'); "
+        "spec = importlib.util.spec_from_file_location('iso_openspec_tools', iso / 'tools.py'); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        "resolved = mod._resolve_governance_core_dir(); "
+        "gov = mod._load_governance_core(); "
+        "print(json.dumps({"
+        "'resolved': str(resolved), "
+        "'expected': str((iso / '_core').resolve()), "
+        "'sys_path0_unchanged': sys.path[0] == before, "
+        "'gate_policy_file': str(Path(gov.gate_policy.__file__).resolve()), "
+        "'shell_guard_file': str(Path(gov.shell_guard.__file__).resolve()), "
+        "}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe],
+        cwd=str(iso_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    info = json.loads(proc.stdout.strip())
+    assert info["resolved"] == info["expected"]
+    assert info["sys_path0_unchanged"] is True
+    assert Path(info["gate_policy_file"]).parent == iso_core.resolve()
+    assert Path(info["shell_guard_file"]).parent == iso_core.resolve()
+
+
+def test_inv3_bundled_core_matches_monorepo_governance_core_sha256():
+    """Bundled _core/*.py SHA-256 matches .agents/plugins/hermes-governance/core/*.py when present."""
+    monorepo_core = None
+    for ancestor in (PLUGIN_ROOT, *PLUGIN_ROOT.parents):
+        cand = ancestor / ".agents" / "plugins" / "hermes-governance" / "core"
+        if cand.is_dir():
+            monorepo_core = cand
+            break
+    if monorepo_core is None:
+        pytest.skip("monorepo .agents/plugins/hermes-governance/core/ not present")
+
+    bundled_core = PLUGIN_ROOT / "_core"
+    mono_files = {p.name: p for p in sorted(monorepo_core.glob("*.py"))}
+    bundled_files = {p.name: p for p in sorted(bundled_core.glob("*.py"))}
+    assert set(bundled_files) == set(mono_files), (
+        f"filename drift: missing={sorted(set(mono_files) - set(bundled_files))} "
+        f"extra={sorted(set(bundled_files) - set(mono_files))}"
+    )
+    mismatches = []
+    for name in sorted(mono_files):
+        h_mono = hashlib.sha256(mono_files[name].read_bytes()).hexdigest()
+        h_bun = hashlib.sha256(bundled_files[name].read_bytes()).hexdigest()
+        if h_mono != h_bun:
+            mismatches.append(f"{name}: mono={h_mono} bundled={h_bun}")
+    assert not mismatches, f"_core SHA-256 drift vs monorepo core/: {mismatches}"
